@@ -56,6 +56,17 @@ export function classify(birth: string | null | undefined, department: Education
   };
 }
 
+export type GroupChoice = { class_group_override?: string | null; class_group_override_year?: number | null };
+
+/**
+ * Troca de turma: a turma escolhida pela coordenação vale só no ano em que foi escolhida; nos outros anos
+ * (e na renovação para o ano seguinte) volta a valer a turma da idade em 30/06.
+ */
+export function chosenGroup(row: GroupChoice, department: EducationDepartment, year: number) {
+  const chosen = row.class_group_override;
+  return chosen && row.class_group_override_year === year && groupNames(department).includes(chosen) ? chosen : null;
+}
+
 /** Menor de 18 anos na data de hoje (exige responsável). */
 export function isMinor(birth: string, today: string) {
   const [by, bm, bd] = birth.split("-").map(Number);

@@ -4,11 +4,11 @@ import { appendAudit } from "@/lib/audit";
 import { assertSameOrigin } from "@/lib/csrf";
 import { transaction } from "@/lib/db";
 import { AppError, errorResponse } from "@/lib/errors";
-import { EDUCATION_LABEL, classify, renewalTargetYear } from "@/lib/education";
+import { EDUCATION_LABEL, chosenGroup, classify, renewalTargetYear } from "@/lib/education";
 import {
   EVANGELIZANDO_COLUMNS, allowedGroups, assertGroupAllowed, requireEducation, withEffectiveStatus, type EvangelizandoRow
 } from "@/lib/education-data";
-import { evangelizandoSchema, evangelizandoValues, validateEvangelizando } from "@/lib/evangelizando-schema";
+import { evangelizandoSchema, evangelizandoValues, pickGroup, validateEvangelizando } from "@/lib/evangelizando-schema";
 import { todayInSaoPaulo } from "@/lib/workers";
 
 const patchSchema = z.discriminatedUnion("op", [
@@ -46,11 +46,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         const target = renewalTargetYear(before, currentYear);
         const c = classify(before.birth_date, department, target);
         if (!c.valid) throw new AppError(`Para ${target}, a idade corresponde a “${c.group}”, fora do Departamento da ${label}. Revise o enquadramento antes da renovação.`, 409, "OUT_OF_RANGE");
-        const active = classify(before.birth_date, department, Math.min(currentYear, target));
+        const activeYear = Math.min(currentYear, target);
+        const active = classify(before.birth_date, department, activeYear);
+        // A troca de turma do ano em curso continua até 31/12; no ano renovado vale a turma da idade.
+        const kept = chosenGroup(before, department, activeYear);
         await client.query(
           `update app.evangelizandos set valid_through_year=$2, manual_inactive=false, inactive_at=null, inactive_reason=null, status='active',
               class_group=$3, age_reference=$4, updated_by=$5, updated_at=now(), version=version+1 where id=$1`,
-          [id, target, active.valid ? active.group : c.group, active.valid ? active.age : c.age, actor.id]
+          [id, target, kept ?? (active.valid ? active.group : c.group), active.valid ? active.age : c.age, actor.id]
         );
         await client.query(
           "insert into app.evangelizando_renewals (evangelizando_id, year, class_group, renewed_by) values ($1,$2,$3,$4) on conflict (evangelizando_id, year) do nothing",
@@ -77,9 +80,17 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       }
 
       const reference = before.valid_through_year >= currentYear ? currentYear : before.valid_through_year;
-      const c = validateEvangelizando(input, department, today, Math.max(reference, Number(before.filled_date.slice(0, 4))));
-      assertGroupAllowed(groups, c.group);
+      const year = Math.max(reference, Number(before.filled_date.slice(0, 4)));
+      const c = validateEvangelizando(input, department, today, year);
+      const pick = pickGroup(input, department, c.group);
+      assertGroupAllowed(groups, pick.group);
       const inactivating = input.manual_inactive && !before.manual_inactive;
+      const previousChoice = chosenGroup(before, department, year);
+      const regrouped = previousChoice !== pick.override;
+      // Troca de outro ano (que só vale naquele ano) é mantida quando a ficha deste ano não troca a turma.
+      const keepOther = !pick.override && before.class_group_override_year !== year;
+      const override = pick.override ?? (keepOther ? before.class_group_override ?? null : null);
+      const overrideYear = pick.override ? year : keepOther && override ? before.class_group_override_year ?? null : null;
       await client.query(
         `update app.evangelizandos set full_name=$1, birth_date=$2::date, guardian_name=$3, guardian_relation=$4, guardian_phone=$5, whatsapp=$6,
             address=$7, point_reference=$8, father_name=$9, father_contact=$10, mother_name=$11, mother_contact=$12, religion=$13,
@@ -88,17 +99,23 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
             inactive_at=case when $20 then coalesce(inactive_at, current_date) else null end,
             inactive_reason=case when $20 then 'Inativação manual' else null end,
             status=case when $20 then 'inactive' else 'active' end,
-            updated_by=$21, updated_at=now(), version=version+1
+            updated_by=$21, updated_at=now(), version=version+1,
+            class_group_override=$23, class_group_override_year=$24
           where id=$22`,
-        [...evangelizandoValues(input), input.filled_date ?? "", c.group, c.age, input.manual_inactive, actor.id, id]
+        [...evangelizandoValues(input), input.filled_date ?? "", pick.group, c.age, input.manual_inactive, actor.id, id, override, overrideYear]
       );
       await appendAudit(actor, {
-        category: "Edição", action: inactivating ? "Matrícula inativada" : "Atualização de matrícula", module: label, section: "Evangelizandos",
-        entityType: "evangelizando", entityId: id,
-        before: { class_group: before.class_group, manual_inactive: before.manual_inactive },
-        after: { class_group: c.group, manual_inactive: input.manual_inactive }
+        category: "Edição", action: inactivating ? "Matrícula inativada" : regrouped ? "Troca de turma" : "Atualização de matrícula",
+        module: label, section: "Evangelizandos", entityType: "evangelizando", entityId: id,
+        details: regrouped
+          ? pick.override
+            ? `Turma de ${year}: ${pick.override} (trocada; pela idade: ${c.group})`
+            : `Turma de ${year}: volta para a da idade (${c.group})`
+          : undefined,
+        before: { class_group: before.class_group, class_group_override: previousChoice, manual_inactive: before.manual_inactive },
+        after: { class_group: pick.group, class_group_override: pick.override, manual_inactive: input.manual_inactive }
       }, client);
-      return { group: c.group };
+      return { group: pick.group };
     });
     return Response.json(result);
   } catch (error) {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AppError } from "@/lib/errors";
-import { classify, guardianRequired, type EducationDepartment } from "@/lib/education";
+import { classify, groupNames, guardianRequired, type EducationDepartment } from "@/lib/education";
 
 const text = (max: number) => z.string().trim().max(max).optional().default("");
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -22,7 +22,9 @@ export const evangelizandoSchema = z.object({
   religion: text(80),
   marital_status: text(40),
   rancho_requested: z.boolean().default(false),
-  notes: text(2000)
+  notes: text(2000),
+  /** Troca de turma: vazio = turma da idade (automática). */
+  class_group_override: text(60)
 });
 
 export type EvangelizandoInput = z.infer<typeof evangelizandoSchema>;
@@ -39,6 +41,17 @@ export function validateEvangelizando(input: EvangelizandoInput, department: Edu
     throw new AppError("Para solicitar o rancho familiar, informe o nome do responsável.");
   }
   return c;
+}
+
+/**
+ * Turma final da matrícula: a escolhida (troca de turma, só entre as turmas do departamento) ou a da idade.
+ * Escolher a própria turma da idade não grava troca.
+ */
+export function pickGroup(input: EvangelizandoInput, department: EducationDepartment, ageGroup: string) {
+  const chosen = input.class_group_override;
+  if (!chosen || chosen === ageGroup) return { group: ageGroup, override: null };
+  if (!groupNames(department).includes(chosen)) throw new AppError("Turma inválida para este departamento.");
+  return { group: chosen, override: chosen };
 }
 
 export const evangelizandoValues = (input: EvangelizandoInput) => [

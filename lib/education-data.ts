@@ -5,7 +5,7 @@ import { AppError, AuthorizationError } from "@/lib/errors";
 import { flagForDepartment, requireFlag } from "@/lib/feature-flags";
 import { ATTENDANCE_MODULE, CALL_MODULE } from "@/lib/department-modules";
 import { assertModule, departmentModuleAccess, hasModule, hasPermission } from "@/lib/permissions";
-import { classify, enrollmentStatus, isEducationDepartment, type EducationDepartment } from "@/lib/education";
+import { chosenGroup, classify, enrollmentStatus, isEducationDepartment, type EducationDepartment } from "@/lib/education";
 import { todayInSaoPaulo } from "@/lib/workers";
 
 export const educationDepartment = z.custom<EducationDepartment>(isEducationDepartment, "Departamento inválido.");
@@ -68,6 +68,7 @@ export function assertGroupAllowed(groups: string[] | null, group: string) {
 export type EvangelizandoRow = {
   id: string; department_key: EducationDepartment; full_name: string; birth_date: string | null; filled_date: string;
   class_group: string | null; valid_through_year: number; manual_inactive: boolean; version: number;
+  class_group_override?: string | null; class_group_override_year?: number | null;
   [key: string]: unknown;
 };
 
@@ -77,18 +78,25 @@ export const EVANGELIZANDO_COLUMNS = `e.id, e.department_key, e.full_name, ${dat
   e.age_reference, e.guardian_name, e.guardian_relation, e.guardian_phone, e.whatsapp, e.address, e.point_reference,
   e.father_name, e.father_contact, e.mother_name, e.mother_contact, e.religion, e.marital_status,
   e.valid_through_year, e.manual_inactive, ${dateText("e.inactive_at")}, e.inactive_reason, e.rancho_requested, e.notes,
-  e.photo_attachment_id, e.version, e.updated_at`;
+  e.photo_attachment_id, e.class_group_override, e.class_group_override_year, e.version, e.updated_at`;
 
-/** Situação e turma efetivas no ano (a turma é recalculada pela idade em 30/06 enquanto a matrícula vigora). */
+/**
+ * Situação e turma efetivas no ano: enquanto a matrícula vigora, a turma é a escolhida pela coordenação para o ano
+ * (troca de turma) ou, sem troca, a recalculada pela idade em 30/06.
+ */
 export function withEffectiveStatus<T extends EvangelizandoRow>(row: T, year = Number(todayInSaoPaulo().slice(0, 4))) {
   const status = enrollmentStatus(row, year);
   const current = status.active ? classify(row.birth_date, row.department_key, year) : null;
+  const chosen = status.active ? chosenGroup(row, row.department_key, year) : null;
   return {
     ...row,
     active: status.active,
     status_reason: status.reason,
-    current_group: current?.valid ? current.group : row.class_group,
-    current_age: current?.age ?? row.age_reference ?? null
+    current_group: chosen ?? (current?.valid ? current.group : row.class_group),
+    current_age: current?.age ?? row.age_reference ?? null,
+    /** Turma trocada pela coordenação neste ano; `age_group` é a que valeria pela idade. */
+    group_changed: Boolean(chosen),
+    age_group: current?.valid ? current.group : null
   };
 }
 
@@ -103,7 +111,7 @@ export async function activeForYear(department: EducationDepartment, year: numbe
   );
   return result.rows.map((row) => {
     const c = classify(row.birth_date, department, year);
-    return { ...row, current_group: c.valid ? c.group : row.class_group ?? "" };
+    return { ...row, current_group: chosenGroup(row, department, year) ?? (c.valid ? c.group : row.class_group ?? "") };
   });
 }
 

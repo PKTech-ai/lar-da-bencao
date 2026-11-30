@@ -73,7 +73,10 @@ describe("aniversariantes", () => {
   });
 });
 
-type Student = { id: string; department_key: "infancia" | "juventude"; full_name: string; birth_date: string; filled_date: string; class_group: string; valid_through_year: number; manual_inactive: boolean; version: number; age_reference: number };
+type Student = {
+  id: string; department_key: "infancia" | "juventude"; full_name: string; birth_date: string; filled_date: string; class_group: string; valid_through_year: number;
+  manual_inactive: boolean; version: number; age_reference: number; class_group_override: string | null; class_group_override_year: number | null;
+};
 
 const state = vi.hoisted(() => ({
   role: "coordenador",
@@ -93,8 +96,21 @@ function fake(text: string, values: unknown[] = []): { rows: unknown[]; rowCount
   if (sql.startsWith("select distinct g.class_group")) return { rows: state.links.filter((l) => l.email === values[1]).map((l) => ({ class_group: l.class_group })) };
   if (sql.startsWith("insert into app.evangelizandos")) {
     const id = uuid(++state.seq);
-    state.students.set(id, { id, department_key: values[16] as "infancia", full_name: String(values[0]), birth_date: String(values[1]), filled_date: String(values[17]), class_group: String(values[18]), age_reference: Number(values[19]), valid_through_year: Number(values[20]), manual_inactive: false, version: 1 });
+    state.students.set(id, {
+      id, department_key: values[16] as "infancia", full_name: String(values[0]), birth_date: String(values[1]), filled_date: String(values[17]), class_group: String(values[18]),
+      age_reference: Number(values[19]), valid_through_year: Number(values[20]), manual_inactive: false, version: 1,
+      class_group_override: values[22] as string | null, class_group_override_year: values[23] as number | null
+    });
     return { rows: [{ id }] };
+  }
+  if (sql.startsWith("update app.evangelizandos set full_name=")) {
+    const s = state.students.get(String(values[21]))!;
+    Object.assign(s, {
+      full_name: String(values[0]), birth_date: String(values[1]), class_group: String(values[17]), age_reference: Number(values[18]),
+      manual_inactive: Boolean(values[19]), class_group_override: values[22] as string | null, class_group_override_year: values[23] as number | null
+    });
+    s.version += 1;
+    return { rows: [], rowCount: 1 };
   }
   if (sql.includes("from app.evangelizandos e where e.id=$1 for update")) {
     const s = state.students.get(String(values[0]));
@@ -208,6 +224,42 @@ describe("rotas da Infância", () => {
     expect(await renewed.json()).toMatchObject({ valid_through_year: 2027, group: "1º Ciclo" });
     expect(state.renewals).toHaveLength(1);
     expect(state.audits).toContain("Renovação de matrícula");
+  });
+
+  it("troca de turma: vale na lista e na chamada, recusa turma de fora e volta para a da idade", async () => {
+    const created = await enroll({ birth_date: "2020-03-01", class_group_override: "1º Ciclo" });
+    expect(created.status).toBe(201);
+    const { id, group } = await created.json();
+    expect(group).toBe("1º Ciclo");
+    expect(state.students.get(id)).toMatchObject({ class_group: "1º Ciclo", class_group_override: "1º Ciclo", class_group_override_year: 2026 });
+
+    const list = await (await students.GET(req("GET", undefined, "https://app.test/api?department=infancia"))).json();
+    expect(list.evangelizandos[0]).toMatchObject({ current_group: "1º Ciclo", group_changed: true, age_group: "Jardim" });
+    const sheet = await (await attendance.GET(req("GET", undefined, "https://app.test/x?month=2026-09"), params({ department: "infancia" }))).json();
+    expect(sheet.students[0]).toMatchObject({ id, group: "1º Ciclo" });
+
+    const base = { full_name: "Criança Teste", guardian_name: "Mãe", birth_date: "2020-03-01", manual_inactive: false };
+    expect((await student.PATCH(req("PATCH", { ...base, op: "update", class_group_override: "Juventude", version: 1 }), params({ id }))).status).toBe(400);
+    const moved = await student.PATCH(req("PATCH", { ...base, op: "update", class_group_override: "Maternal", version: 1 }), params({ id }));
+    expect(await moved.json()).toEqual({ group: "Maternal" });
+    expect(state.audits).toContain("Troca de turma");
+
+    const back = await student.PATCH(req("PATCH", { ...base, op: "update", class_group_override: "", version: 2 }), params({ id }));
+    expect(await back.json()).toEqual({ group: "Jardim" });
+    expect(state.students.get(id)).toMatchObject({ class_group: "Jardim", class_group_override: null, class_group_override_year: null });
+  });
+
+  it("troca de turma de outro ano não vale no ano corrente e é mantida ao editar a ficha", async () => {
+    const id = (await (await enroll({ birth_date: "2020-03-01" })).json()).id;
+    Object.assign(state.students.get(id)!, { class_group_override: "Maternal", class_group_override_year: 2025 });
+    const list = await (await students.GET(req("GET", undefined, "https://app.test/api?department=infancia"))).json();
+    expect(list.evangelizandos[0]).toMatchObject({ current_group: "Jardim", group_changed: false });
+
+    const base = { full_name: "Criança Teste", guardian_name: "Mãe", birth_date: "2020-03-01", manual_inactive: false };
+    const saved = await student.PATCH(req("PATCH", { ...base, op: "update", class_group_override: "", version: 1 }), params({ id }));
+    expect(await saved.json()).toEqual({ group: "Jardim" });
+    expect(state.students.get(id)).toMatchObject({ class_group_override: "Maternal", class_group_override_year: 2025 });
+    expect(state.audits).toContain("Atualização de matrícula");
   });
 
   it("não renova quando a idade do próximo ano sai da faixa", async () => {

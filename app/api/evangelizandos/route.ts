@@ -8,7 +8,7 @@ import {
   EVANGELIZANDO_COLUMNS, allowedGroups, assertGroupAllowed, canEditEducation, educationDepartment, requireEducation, withEffectiveStatus,
   type EvangelizandoRow
 } from "@/lib/education-data";
-import { evangelizandoSchema, evangelizandoValues, validateEvangelizando } from "@/lib/evangelizando-schema";
+import { evangelizandoSchema, evangelizandoValues, pickGroup, validateEvangelizando } from "@/lib/evangelizando-schema";
 import { todayInSaoPaulo } from "@/lib/workers";
 
 const createSchema = evangelizandoSchema.extend({ department_key: educationDepartment });
@@ -42,24 +42,26 @@ export async function POST(request: Request) {
     const filled = input.filled_date || today;
     const year = Number(filled.slice(0, 4));
     const c = validateEvangelizando(input, department, today, year);
-    assertGroupAllowed(await allowedGroups(actor, department, "evangelizandos"), c.group);
+    const pick = pickGroup(input, department, c.group);
+    assertGroupAllowed(await allowedGroups(actor, department, "evangelizandos"), pick.group);
     const id = await transaction(async (client) => {
       const inserted = await client.query<{ id: string }>(
         `insert into app.evangelizandos (full_name, birth_date, guardian_name, guardian_relation, guardian_phone, whatsapp, address,
             point_reference, father_name, father_contact, mother_name, mother_contact, religion, marital_status, rancho_requested, notes,
-            department_key, filled_date, class_group, age_reference, valid_through_year, year_enrolled, status, created_by, updated_by)
-         values ($1,$2::date,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::date,$19,$20,$21,$21,'active',$22,$22)
+            department_key, filled_date, class_group, age_reference, valid_through_year, year_enrolled, status, created_by, updated_by,
+            class_group_override, class_group_override_year)
+         values ($1,$2::date,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::date,$19,$20,$21,$21,'active',$22,$22,$23,$24)
          returning id`,
-        [...evangelizandoValues(input), department, filled, c.group, c.age, year, actor.id]
+        [...evangelizandoValues(input), department, filled, pick.group, c.age, year, actor.id, pick.override, pick.override ? year : null]
       );
       await appendAudit(actor, {
         category: "Inclusão", action: "Matrícula de evangelizando", module: EDUCATION_LABEL[department], section: "Evangelizandos",
         entityType: "evangelizando", entityId: inserted.rows[0].id,
-        details: `${c.group} · matrícula ${year}${input.rancho_requested ? " · rancho solicitado ao Dpto Social" : ""}`
+        details: `${pick.group}${pick.override ? ` (turma trocada; pela idade: ${c.group})` : ""} · matrícula ${year}${input.rancho_requested ? " · rancho solicitado ao Dpto Social" : ""}`
       }, client);
       return inserted.rows[0].id;
     });
-    return Response.json({ id, group: c.group }, { status: 201 });
+    return Response.json({ id, group: pick.group }, { status: 201 });
   } catch (error) {
     return errorResponse(error);
   }

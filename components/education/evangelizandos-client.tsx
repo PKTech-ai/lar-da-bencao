@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { classify, EDUCATION_LABEL, guardianRequired, renewalTargetYear, type EducationDepartment } from "@/lib/education";
+import { chosenGroup, classify, EDUCATION_LABEL, groupNames, guardianRequired, renewalTargetYear, type EducationDepartment } from "@/lib/education";
 import { compressPhoto } from "@/lib/photo-client";
 import { uploadAttachment } from "@/lib/upload-client";
 
@@ -12,9 +12,12 @@ type Row = {
   religion: string | null; marital_status: string | null; valid_through_year: number; manual_inactive: boolean;
   inactive_at: string | null; rancho_requested: boolean; notes: string; photo_attachment_id: string | null; version: number;
   active: boolean; status_reason: string; current_group: string | null; current_age: number | null;
+  class_group_override: string | null; class_group_override_year: number | null; group_changed: boolean; age_group: string | null;
 };
 
 const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+/** Ano da ficha: o corrente, ou o da validade se a matrícula venceu (mesma regra do servidor). */
+const yearOf = (row: Row | null) => Math.min(Number(today().slice(0, 4)), row?.valid_through_year ?? 9999);
 const br = (d: string | null) => (d ? d.split("-").reverse().join("/") : "—");
 const FIELDS: [keyof Row, string, number][] = [
   ["guardian_relation", "Parentesco do responsável", 60], ["guardian_phone", "Telefone", 40], ["whatsapp", "WhatsApp", 40],
@@ -30,6 +33,8 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
   const [status, setStatus] = useState("active");
   const [editing, setEditing] = useState<Row | "new" | null>(null);
   const [birth, setBirth] = useState("");
+  /** Turma escolhida na ficha ("" = a da idade). */
+  const [turma, setTurma] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -63,13 +68,18 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
       .then(async (text) => { setMessage(text); return load(); })
       .catch(async (caught) => { setError(caught instanceof Error ? caught.message : "Falha na operação."); return load().catch(() => [] as Row[]); });
     const row = reopen.current ? fresh.find((r) => r.id === reopen.current) : undefined;
-    if (row) { setEditing(row); setBirth(row.birth_date); }
+    if (row) fill(row);
     setBusy(false);
   }
 
-  function open(row: Row | "new") {
+  function fill(row: Row | "new") {
     setEditing(row);
     setBirth(row === "new" ? "" : row.birth_date);
+    setTurma(row === "new" ? "" : chosenGroup(row, department, yearOf(row)) ?? "");
+  }
+
+  function open(row: Row | "new") {
+    fill(row);
     setPhoto(null);
     setError(""); setMessage("");
   }
@@ -88,7 +98,7 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
-    const payload: Record<string, unknown> = Object.fromEntries(["full_name", "birth_date", "filled_date", "guardian_name", "notes", ...FIELDS.map(([k]) => k)].map((k) => [k, String(values.get(k) ?? "")]));
+    const payload: Record<string, unknown> = Object.fromEntries(["full_name", "birth_date", "filled_date", "guardian_name", "notes", "class_group_override", ...FIELDS.map(([k]) => k)].map((k) => [k, String(values.get(k) ?? "")]));
     payload.rancho_requested = values.get("rancho_requested") === "on";
     void run(async () => {
       let id: string;
@@ -120,7 +130,10 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
 
   function renew(row: Row) {
     const target = renewalTargetYear(row, Number(today().slice(0, 4)));
-    if (!window.confirm(`Renovar a matrícula de ${row.full_name} até ${target}?`)) return;
+    const changed = row.group_changed && (row.class_group_override_year ?? 0) < target
+      ? `\n\nA troca de turma (${row.current_group}) vale só em ${row.class_group_override_year}: em ${target} a turma volta a ser a da idade. Se precisar, troque de novo na ficha.`
+      : "";
+    if (!window.confirm(`Renovar a matrícula de ${row.full_name} até ${target}?${changed}`)) return;
     void run(async () => {
       const body = await send(`/api/evangelizandos/${row.id}`, "PATCH", { op: "renew", version: row.version });
       close();
@@ -137,6 +150,7 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
   const form = editing === "new" ? null : editing;
   const referenceYear = form ? Math.min(Number(today().slice(0, 4)), form.valid_through_year) : Number(today().slice(0, 4));
   const preview = useMemo(() => (birth ? classify(birth, department, referenceYear) : null), [birth, department, referenceYear]);
+  const chosen = preview?.valid && turma && turma !== preview.group ? turma : "";
   const needsGuardian = birth ? guardianRequired(department, birth, today()) : department === "infancia";
   const term = search.trim().normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
   const visible = rows.filter((r) => (status === "all" || (status === "active") === r.active)
@@ -162,6 +176,21 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
               <label>Data da ficha<input name="filled_date" type="date" max={today()} defaultValue={form?.filled_date ?? today()} disabled={Boolean(form)} /></label>
             </div>
             {preview ? <div className={preview.valid ? "success" : "error"}>{preview.message}</div> : null}
+            {preview?.valid ? (
+              <div className="form-row">
+                <label>Turma
+                  <select name="class_group_override" value={chosen} onChange={(e) => setTurma(e.target.value)} disabled={!canEdit}>
+                    <option value="">{preview.group} — pela idade</option>
+                    {groupNames(department).filter((g) => g !== preview.group).map((g) => <option key={g} value={g}>{g}</option>)}
+                  </select>
+                </label>
+              </div>
+            ) : null}
+            {preview?.valid && chosen ? (
+              <div className="notice">
+                Turma trocada para <strong>{chosen}</strong> (pela idade seria {preview.group}). A troca vale só em {referenceYear}: na renovação, volta a ser a turma da idade.
+              </div>
+            ) : null}
             <div className="form-row">
               <label>Responsável{needsGuardian ? " *" : ""}<input name="guardian_name" maxLength={160} required={needsGuardian} defaultValue={form?.guardian_name ?? ""} /></label>
               {FIELDS.slice(0, 3).map(([key, text, max]) => <label key={key}>{text}<input name={key} maxLength={max} defaultValue={(form?.[key] as string) ?? ""} /></label>)}
@@ -219,7 +248,7 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
       ) : null}
       <section className="card">
         <div className="toolbar">
-          <div><h2 style={{ marginBottom: 2 }}>Evangelizandos</h2><span className="small muted">Turma calculada pela idade em 30 de junho. Matrícula anual: vence em 31/12 e pode ser renovada.</span></div>
+          <div><h2 style={{ marginBottom: 2 }}>Evangelizandos</h2><span className="small muted">Turma calculada pela idade em 30 de junho (pode ser trocada na ficha, se necessário). Matrícula anual: vence em 31/12 e pode ser renovada.</span></div>
           <div className="row-actions">
             <button className="button no-print" onClick={() => window.print()}>⎙ Imprimir</button>
             <a className="button no-print" href={treatmentHref()} target="_blank" rel="noreferrer">⎙ Ficha de tratamento em branco</a>
@@ -243,7 +272,10 @@ export function EvangelizandosClient({ department }: { department: EducationDepa
                   <td>{r.photo_attachment_id
                     ? <a className="link-button" href={`/api/attachments/${r.photo_attachment_id}/download?inline=1`} target="_blank" rel="noreferrer">Ver foto</a>
                     : <span className="small muted">Sem foto</span>}</td>
-                  <td><strong>{r.full_name}</strong><br /><span className="small">{r.current_group ?? "—"}{r.current_age !== null ? ` · ${r.current_age} anos em 30/06` : ""}</span></td>
+                  <td>
+                    <strong>{r.full_name}</strong><br /><span className="small">{r.current_group ?? "—"}{r.current_age !== null ? ` · ${r.current_age} anos em 30/06` : ""}</span>
+                    {r.group_changed ? <><br /><span className="small muted">Turma trocada{r.age_group ? ` · pela idade: ${r.age_group}` : ""}</span></> : null}
+                  </td>
                   <td>{br(r.birth_date)}</td>
                   <td>{r.guardian_name ?? "—"}{r.guardian_relation ? <><br /><span className="small muted">{r.guardian_relation}</span></> : null}</td>
                   <td>{[r.guardian_phone, r.whatsapp].filter(Boolean).join(" · ") || "—"}</td>
