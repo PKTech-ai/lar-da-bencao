@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api } from "@/lib/client-api";
 import type { MyArea } from "@/lib/my-area";
 import { brDate, formatMoney } from "@/lib/resources/types";
+import { WEEKDAYS } from "@/lib/worker-constants";
 import { createClient } from "@/lib/supabase/client";
 
 type Account = {
@@ -16,6 +17,13 @@ const MONTHS = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Jul
 
 function monthLabel(month: string) {
   return month.split("-").reverse().join("/");
+}
+
+/** "2026-12-02" → "02/12/2026 - Quarta" (dia da semana calculado em UTC para não mudar com o fuso). */
+function dateWithWeekday(date: string) {
+  const [y, m, d] = date.slice(0, 10).split("-").map(Number);
+  const day = y && m && d ? WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] : "";
+  return day ? `${brDate(date)} - ${day}` : brDate(date);
 }
 
 export function AccountClient() {
@@ -130,7 +138,7 @@ export function AccountClient() {
             {area.scales.map((item, index) => (
               <li key={`${item.date}-${item.activity}-${index}`}>
                 <strong>{item.activity}</strong>
-                {item.date ? brDate(item.date) : "Data a definir"}
+                {item.date ? dateWithWeekday(item.date) : "Data a definir"}
                 <small>{[item.place || item.role, item.status].filter(Boolean).join(" · ")}</small>
               </li>
             ))}
