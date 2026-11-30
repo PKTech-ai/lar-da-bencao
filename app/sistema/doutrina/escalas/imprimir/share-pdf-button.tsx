@@ -107,7 +107,7 @@ async function buildPdf(fileName: string): Promise<File> {
   return new File([pdf.output("blob")], fileName, { type: "application/pdf" });
 }
 
-/** As folhas de um dia: uma só (com a letra reduzida até 82% se preciso) ou, se não couber, várias com o cabeçalho
+/** As folhas de um dia: uma só (com a letra ajustada para encher a folha, ver sheet-fit.tsx) ou, se não couber, várias com o cabeçalho
  *  repetido e as seções que couberem em cada uma, sem cortar tabela — como sai na impressão. */
 function sheetsOf(day: HTMLElement, stage: HTMLElement): HTMLElement[] {
   const whole = day.cloneNode(true) as HTMLElement;

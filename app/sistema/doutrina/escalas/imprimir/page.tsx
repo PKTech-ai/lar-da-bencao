@@ -18,8 +18,11 @@ const QUOTE_SOURCE = "O Evangelho Segundo o Espiritismo — Cap. XX, item 5 — 
 
 // Folha impressa: A4 deitada; cada dia começa numa folha nova; nenhuma tabela é cortada; se o dia não couber
 // numa folha, segue na próxima com o mesmo cabeçalho. Estilo só desta página (a tela de edição usa .scale-sheet).
-// Os tamanhos seguem --sp-scale, que o SheetFit reduz um pouco na hora de imprimir quando isso põe o dia numa folha só.
-const s = (px: number) => `calc(${px}px * var(--sp-scale, 1))`;
+// Letra 20% maior que a original (reclamação de leitura): com mais que isso a quarta-feira, o dia mais cheio, passaria
+// de 3 folhas (medido na escala de dezembro/2026). Na hora de imprimir, o SheetFit ainda aumenta (--sp-scale) o dia que
+// tem folga, até encher a folha, ou reduz um pouco o que passaria pouco de uma folha (ver sheet-fit.tsx).
+const BASE = 1.2;
+const s = (px: number) => `calc(${+(px * BASE).toFixed(2)}px * var(--sp-scale, 1))`;
 const PRINT_CSS = `
 @page { size: A4 landscape; margin: 8mm; }
 .scale-print { display: grid; gap: 18px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
