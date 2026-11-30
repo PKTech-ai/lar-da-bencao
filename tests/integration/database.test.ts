@@ -975,4 +975,31 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     const renamed = await query<{ scale_name: string }>("update app.workers set full_name = $2, scale_name = scale_name where id = $1 returning scale_name", [typed.id, `Roberto${tag} Carlos Lima Neto`]);
     expect(renamed.rows[0].scale_name).toBe("Robertinho");
   });
+
+  it("nome na escala direto na lista: só o Administrador grava, com versão e Dedo-duro", async () => {
+    const route = await import("@/app/api/workers/[id]/nome-escala/route");
+    const tag = randomUUID().slice(0, 6);
+    const created = (await query<{ id: string; version: number }>(
+      "insert into app.workers (full_name, status) values ($1,'active') returning id, version", [`Lista${tag} Meio Final${tag}`]
+    )).rows[0];
+    const call = (body: object) => route.PATCH(json("PATCH", body), { params: Promise.resolve({ id: created.id }) });
+
+    current.actor = coordinator;
+    expect((await call({ scale_name: "Outro", version: created.version })).status).toBe(403);
+
+    current.actor = admin;
+    const saved = await call({ scale_name: "  Irmã   Lista ", version: created.version });
+    expect(saved.status).toBe(200);
+    const body = await saved.json();
+    expect(body).toMatchObject({ scale_name: "Irmã Lista", version: created.version + 1 });
+    // Versão antiga: recusa em vez de sobrescrever.
+    expect((await call({ scale_name: "Velha", version: created.version })).status).toBe(409);
+    // Em branco volta ao automático.
+    const cleared = await (await call({ scale_name: "", version: body.version })).json();
+    expect(cleared.scale_name).toBe(`Lista${tag} Final${tag}`);
+    const audit = await query<{ after_json: { scale_name: string } }>(
+      "select after_json from app.audit_events where action = 'Nome na escala alterado' and entity_id = $1 order by sequence desc limit 1", [created.id]
+    );
+    expect(audit.rows[0].after_json.scale_name).toBe(`Lista${tag} Final${tag}`);
+  });
 });

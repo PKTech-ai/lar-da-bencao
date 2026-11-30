@@ -34,6 +34,8 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  /** Nome na escala gravando (ou gravado) direto na lista, por ficha. */
+  const [nameStatus, setNameStatus] = useState<Record<string, "saving" | "saved" | "error">>({});
   const label = (key: string) => departments.find((d) => d.key === key)?.label ?? key;
   const canEdit = (w: WorkerRow) => updateScope === null || w.departments.some((d) => updateScope.includes(d));
 
@@ -99,6 +101,23 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
     });
   }
 
+  /** Grava o nome na escala ao sair do campo (ou Enter). Em branco volta ao automático. */
+  async function saveScaleName(worker: WorkerRow, input: HTMLInputElement) {
+    const value = input.value.trim().replace(/\s+/g, " ");
+    if (value === (worker.scale_name ?? "")) { input.value = worker.scale_name ?? ""; return; }
+    setNameStatus((current) => ({ ...current, [worker.id]: "saving" }));
+    setError("");
+    try {
+      const body = await send(`/api/workers/${worker.id}/nome-escala`, "PATCH", { scale_name: value, version: worker.version });
+      setWorkers((list) => list.map((w) => (w.id === worker.id ? { ...w, scale_name: body.scale_name, version: body.version } : w)));
+      setNameStatus((current) => ({ ...current, [worker.id]: "saved" }));
+    } catch (caught) {
+      input.value = worker.scale_name ?? "";
+      setNameStatus((current) => ({ ...current, [worker.id]: "error" }));
+      setError(caught instanceof Error ? caught.message : "Falha ao gravar o nome na escala.");
+    }
+  }
+
   function remove(worker: WorkerRow) {
     if (!window.confirm(`Excluir a ficha de ${worker.full_name}? O acesso ao sistema, se já existir, continua e só perde o vínculo com esta ficha.`)) return;
     void run(async () => {
@@ -125,7 +144,7 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
 
   const current = workers.find((w) => w.id === openId) ?? null;
   const term = search.trim().toLocaleLowerCase("pt-BR");
-  const visible = workers.filter((w) => !term || [w.full_name, ...w.departments.map(label), ...w.functions].join(" ").toLocaleLowerCase("pt-BR").includes(term));
+  const visible = workers.filter((w) => !term || [w.full_name, w.scale_name ?? "", ...w.departments.map(label), ...w.functions].join(" ").toLocaleLowerCase("pt-BR").includes(term));
   const more = useShowMore(visible.length, `${term}|${status}|${department}`);
   const editNotice = editing?.status === "pending" || editing?.status === "rejected"
     ? "Esta ficha ainda não está aprovada. Ao salvar, ela é aprovada e o trabalhador fica ativo."
@@ -201,11 +220,29 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
         </div>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Nome</th><th>Departamentos</th><th>Funções (Doutrina)</th><th>Contribuição</th><th>Situação</th><th>Ações</th></tr></thead>
+            <thead><tr><th>Nome</th><th>Nome na escala</th><th>Departamentos</th><th>Funções (Doutrina)</th><th>Contribuição</th><th>Situação</th><th>Ações</th></tr></thead>
             <tbody>
               {visible.map((w, i) => (
                 <tr key={w.id} {...more.extra(i)}>
                   <td><strong>{w.full_name}</strong><br /><span className="muted small">{w.phone || "—"}</span></td>
+                  <td className="scale-name-cell">
+                    {canEditFicha ? (
+                      <>
+                        {/* A chave muda com a versão: depois de gravar, o campo mostra o que o banco guardou (ex.: automático). */}
+                        <input key={`${w.id}-${w.version}`} defaultValue={w.scale_name ?? ""} maxLength={160} aria-label={`Nome na escala de ${w.full_name}`}
+                          title="Como aparece na escala. Digite e aperte Enter (ou saia do campo) para gravar. Em branco volta ao automático."
+                          disabled={nameStatus[w.id] === "saving"}
+                          onBlur={(event) => void saveScaleName(w, event.currentTarget)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") event.currentTarget.blur();
+                            if (event.key === "Escape") { event.currentTarget.value = w.scale_name ?? ""; event.currentTarget.blur(); }
+                          }} />
+                        {nameStatus[w.id] === "saving" ? <span className="muted small">Gravando…</span>
+                          : nameStatus[w.id] === "saved" ? <span className="muted small">Gravado ✓</span>
+                            : nameStatus[w.id] === "error" ? <span className="small" style={{ color: "var(--danger)" }}>Não gravou</span> : null}
+                      </>
+                    ) : (w.scale_name || "—")}
+                  </td>
                   <td>{w.departments.map(label).join(", ")}<br /><span className="muted small">Solicitante: {w.origin_department ? label(w.origin_department) : "—"}</span></td>
                   <td>{w.functions.join(", ") || "—"}</td>
                   <td>{contributionLabel(w.contribution_cents, w.contribution_due_day)}</td>
@@ -215,7 +252,7 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
                   </td>
                 </tr>
               ))}
-              {!visible.length ? <tr><td colSpan={6}>Nenhuma ficha encontrada neste filtro.</td></tr> : null}
+              {!visible.length ? <tr><td colSpan={7}>Nenhuma ficha encontrada neste filtro.</td></tr> : null}
             </tbody>
           </table>
         </div>

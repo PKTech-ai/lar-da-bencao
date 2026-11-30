@@ -320,6 +320,9 @@ input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible
 .ficha-head h2 { margin: 0; }
 .ficha-scale-name { width: min(100%, 360px); margin-left: auto; font-weight: 600; }
 .ficha-scale-name .small { font-weight: 400; }
+/* Lista de fichas: nome na escala editável direto na tabela. */
+.scale-name-cell input { min-width: 160px; }
+.scale-name-cell .small { display: block; margin-top: 4px; }
 .filters { display: grid; grid-template-columns: 1.5fr repeat(4, minmax(130px, .7fr)); gap: 10px; margin: 16px 0; align-items: end; }
 .filters > .row-actions { grid-column: span 2; }
 .filters > p { margin: 0 0 11px; }
