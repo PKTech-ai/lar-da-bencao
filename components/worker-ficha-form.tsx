@@ -5,13 +5,14 @@ import { ContributionAmountInput } from "@/components/contribution-amount-input"
 import { MaskedInput } from "@/components/masked-input";
 import { maskCpfInput } from "@/lib/cpf";
 import { maskPhoneInput } from "@/lib/input-masks";
+import { defaultScaleName, formatPersonName } from "@/lib/person-name";
 import { parseMoney } from "@/lib/resources/types";
 import { DOCTRINE_FUNCTIONS, WEEKDAYS } from "@/lib/worker-constants";
 
 export type Option = { key: string; label: string };
 
 export type FichaValues = {
-  full_name: string; cpf?: string | null; email: string | null; phone: string | null; birth_date: string | null;
+  full_name: string; scale_name?: string | null; cpf?: string | null; email: string | null; phone: string | null; birth_date: string | null;
   naturality: string | null; marital_status: string | null; profession: string | null; address: string | null;
   filled_date: string | null; volunteer_service: string; accepts_volunteer_law: boolean; image_authorization: boolean;
   functions: string[]; available_days: number[]; departments: string[]; notes: string;
@@ -25,6 +26,7 @@ export function readFicha(form: HTMLFormElement) {
   const text = (name: string) => String(values.get(name) ?? "");
   return {
     full_name: text("full_name"),
+    scale_name: text("scale_name"),
     cpf: text("cpf"),
     email: text("email"),
     phone: text("phone"),
@@ -59,9 +61,14 @@ function contributionDay(value: string) {
   return Number(value);
 }
 
+/** Nome na escala automático a partir do nome digitado (o banco grava com a mesma regra). */
+const autoScaleName = (fullName: string) => defaultScaleName(formatPersonName(fullName));
+
 export function WorkerFichaForm({
-  departments, initial, originOptions, submitLabel, busy, notice, onSubmit, onCancel
+  title, departments, initial, originOptions, submitLabel, busy, notice, onSubmit, onCancel
 }: {
+  /** Título da ficha; o campo "Nome na escala" fica ao lado dele. */
+  title?: string;
   departments: Option[];
   initial?: FichaValues;
   /** Departamentos que o usuário pode indicar como solicitante (somente no cadastro). */
@@ -74,6 +81,9 @@ export function WorkerFichaForm({
 }) {
   const [selected, setSelected] = useState<string[]>(initial?.departments ?? (originOptions?.[0] ? [originOptions[0].key] : []));
   const [error, setError] = useState("");
+  // Nome na escala: acompanha o nome completo até ser editado à mão (ou enquanto for igual ao automático).
+  const [scaleName, setScaleName] = useState(initial?.scale_name || autoScaleName(initial?.full_name ?? ""));
+  const [scaleAuto, setScaleAuto] = useState(!initial?.scale_name || initial.scale_name === autoScaleName(initial.full_name));
   const doctrine = selected.includes("doutrina");
   const cents = Number(initial?.contribution_cents ?? 0);
   const dueDay = initial?.contribution_due_day;
@@ -92,6 +102,14 @@ export function WorkerFichaForm({
 
   return (
     <form className="form-stack" onSubmit={submit}>
+      <div className="toolbar ficha-head">
+        {title ? <h2>{title}</h2> : null}
+        <label className="ficha-scale-name">Nome na escala
+          <input name="scale_name" value={scaleName} maxLength={160} placeholder="Como aparece na escala de trabalho"
+            onChange={(event) => { setScaleName(event.target.value); setScaleAuto(!event.target.value.trim()); }} />
+          <span className="small muted">Vem do primeiro e do último nome. Pode trocar.</span>
+        </label>
+      </div>
       {notice ? <div className="notice">{notice}</div> : null}
       {originOptions ? (
         <label>Departamento solicitante
@@ -101,7 +119,8 @@ export function WorkerFichaForm({
         </label>
       ) : null}
       <div className="form-row">
-        <label>Nome completo *<input name="full_name" defaultValue={initial?.full_name} required minLength={2} maxLength={160} /></label>
+        <label>Nome completo *<input name="full_name" defaultValue={initial?.full_name} required minLength={2} maxLength={160}
+          onChange={(event) => { if (scaleAuto) setScaleName(autoScaleName(event.target.value)); }} /></label>
         <label>CPF *
           <MaskedInput name="cpf" mask={maskCpfInput} required inputMode="numeric" autoComplete="off" minLength={11} maxLength={14}
             placeholder="000.000.000-00" defaultValue={initial?.cpf ?? ""} />

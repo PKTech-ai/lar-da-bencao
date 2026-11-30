@@ -25,9 +25,10 @@ export async function canEditDoutrina(actor: Actor, module: string) {
 export async function loadScaleOptions(db: Db = pool) {
   // Sequencial: um cliente de transação não aceita consultas simultâneas.
   const workers = await db.query<ScaleWorker>(
-    `select w.id, w.full_name as name, w.functions, coalesce(w.available_days, '{}')::int[] as days
+    // Nome na escala da ficha: é o que aparece na tela da escala e na folha impressa.
+    `select w.id, coalesce(w.scale_name, w.full_name) as name, w.functions, coalesce(w.available_days, '{}')::int[] as days
        from app.workers w join app.worker_departments wd on wd.worker_id = w.id and wd.department_key = 'doutrina'
-      where w.status = 'active' order by w.full_name`
+      where w.status = 'active' order by name, w.full_name`
   );
   const speakers = await db.query<ScaleSpeaker>("select id, full_name as name from app.speakers where active order by full_name");
   // `le`: estudo na pasta "LE" (O Livro dos Espíritos) da biblioteca ou numa subpasta — vai para o estudo de obra do sábado.
@@ -59,7 +60,7 @@ export type FixedRow = { id: string; key: string; worker_id: string; worker_name
 export async function loadFixed(db: Db = pool) {
   const result = await db.query<FixedRow>(
     `select f.id, f.dow || '|' || f.section_index || '|' || f.role_index || '|' || f.position as key, f.worker_id,
-            w.full_name as worker_name, f.section_name, f.role_label, f.created_at, u.full_name as created_by_name
+            coalesce(w.scale_name, w.full_name) as worker_name, f.section_name, f.role_label, f.created_at, u.full_name as created_by_name
        from app.scale_fixed_assignments f
        join app.workers w on w.id = f.worker_id
        join app.users u on u.id = f.created_by

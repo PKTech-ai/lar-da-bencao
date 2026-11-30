@@ -22,7 +22,7 @@ export async function GET(request: Request) {
     const params = new URL(request.url).searchParams;
     const filters = listSchema.parse({ status: params.get("status") ?? undefined, department: params.get("department") ?? undefined });
     const result = await query(
-      `select w.id, w.full_name, w.email, w.phone, w.birth_date, w.status, w.functions, w.available_days,
+      `select w.id, w.full_name, w.scale_name, w.email, w.phone, w.birth_date, w.status, w.functions, w.available_days,
               w.contribution_cents::text as contribution_cents, w.contribution_due_day,
               w.origin_department, w.requested_at, w.approved_at, w.version,
               coalesce(array_agg(wd.department_key order by wd.department_key) filter (where wd.department_key is not null), '{}') as departments,

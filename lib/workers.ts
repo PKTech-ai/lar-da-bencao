@@ -15,6 +15,11 @@ const optionalText = (max: number) => z.string().trim().max(max).optional().defa
 
 export const fichaSchema = z.object({
   full_name: z.string().trim().min(2).max(160).transform(formatPersonName),
+  /**
+   * Nome na escala. Em branco (ou igual ao automático) o banco preenche o automático (app.workers_fill_scale_name);
+   * ausente (cadastro online aplicado a ficha existente) mantém o que já estava gravado.
+   */
+  scale_name: z.string().trim().max(160).transform((value) => value.replace(/\s+/g, " ")).optional(),
   cpf: z.string().trim().refine(isValidCpf, cpfSchemaMessage).transform(cpfDigits),
   email: z.string().trim().email().optional().or(z.literal("")),
   phone: optionalText(40),
@@ -154,13 +159,13 @@ export async function insertWorker(db: Queryable, input: Ficha, options: { origi
   const inserted = await db.query(
     `insert into app.workers (full_name, email, phone, birth_date, naturality, marital_status, profession, address,
         filled_date, volunteer_service, accepts_volunteer_law, image_authorization, functions, available_days,
-        origin_department, notes, contribution_cents, contribution_due_day, status, created_by, updated_by, cpf)
-     values ($1,$2,$3,nullif($4,'')::date,$5,$6,$7,$8,coalesce(nullif($9,'')::date,$10::date),$11,$12,$13,$14,$15,$16,$17,$19,$20,'pending',$18,$18,$21)
+        origin_department, notes, contribution_cents, contribution_due_day, status, created_by, updated_by, cpf, scale_name)
+     values ($1,$2,$3,nullif($4,'')::date,$5,$6,$7,$8,coalesce(nullif($9,'')::date,$10::date),$11,$12,$13,$14,$15,$16,$17,$19,$20,'pending',$18,$18,$21,$22)
      returning id`,
     [input.full_name, input.email || null, input.phone || null, input.birth_date ?? "", input.naturality || null,
       input.marital_status || null, input.profession || null, input.address || null, input.filled_date ?? "", todayInSaoPaulo(),
       input.volunteer_service, input.accepts_volunteer_law, input.image_authorization, input.functions, input.available_days,
-      options.origin, input.notes, options.authorId, input.contribution_cents, input.contribution_due_day, input.cpf]
+      options.origin, input.notes, options.authorId, input.contribution_cents, input.contribution_due_day, input.cpf, input.scale_name ?? null]
   );
   const workerId = (inserted.rows[0] as { id: string }).id;
   for (const department of input.departments) {
@@ -169,31 +174,37 @@ export async function insertWorker(db: Queryable, input: Ficha, options: { origi
   return workerId;
 }
 
-/** Grava a ficha editada e troca os vínculos de departamento; `resubmitted` devolve a ficha para a Diretoria. */
+/**
+ * Grava a ficha editada e troca os vínculos de departamento; `resubmitted` devolve a ficha para a Diretoria.
+ * Devolve o nome na escala que ficou gravado (o banco pode preencher o automático).
+ */
 export async function updateWorkerFicha(
   db: Queryable,
   id: string,
   input: Ficha,
   options: { status: WorkerStatus; resubmitted: boolean; authorId: string }
 ) {
-  await db.query(
+  const saved = await db.query(
     `update app.workers set full_name=$2, email=$3, phone=$4, birth_date=nullif($5,'')::date, naturality=$6,
         marital_status=$7, profession=$8, address=$9, filled_date=coalesce(nullif($10,'')::date, filled_date),
         volunteer_service=$11, accepts_volunteer_law=$12, image_authorization=$13, functions=$14, available_days=$15,
-        notes=$16, status=$17, contribution_cents=$20, contribution_due_day=$21, cpf=$22,
+        notes=$16, status=$17, contribution_cents=$20, contribution_due_day=$21, cpf=$22, scale_name=coalesce($23, scale_name),
         requested_at=case when $18 then now() else requested_at end,
         approved_at=case when $18 then null else approved_at end,
         updated_by=$19, updated_at=now(), version=version+1
-      where id=$1`,
+      where id=$1
+      returning scale_name`,
     [id, input.full_name, input.email || null, input.phone || null, input.birth_date ?? "", input.naturality || null,
       input.marital_status || null, input.profession || null, input.address || null, input.filled_date ?? "",
       input.volunteer_service, input.accepts_volunteer_law, input.image_authorization, input.functions, input.available_days,
-      input.notes, options.status, options.resubmitted, options.authorId, input.contribution_cents, input.contribution_due_day, input.cpf]
+      input.notes, options.status, options.resubmitted, options.authorId, input.contribution_cents, input.contribution_due_day, input.cpf,
+      input.scale_name ?? null]
   );
   await db.query("delete from app.worker_departments where worker_id=$1", [id]);
   for (const department of input.departments) {
     await db.query("insert into app.worker_departments(worker_id, department_key) values ($1,$2)", [id, department]);
   }
+  return (saved.rows[0] as { scale_name: string | null } | undefined)?.scale_name ?? null;
 }
 
 /**

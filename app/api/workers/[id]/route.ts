@@ -20,6 +20,7 @@ const patchSchema = fichaSchema.extend({
 
 type WorkerRow = {
   id: string; full_name: string; cpf: string | null; status: WorkerStatus; version: number; functions: string[]; departments: string[];
+  scale_name: string | null;
 };
 
 async function loadWorker(id: string) {
@@ -68,7 +69,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const author = actor;
     const outcome = await transaction(async (client) => {
       const current = await client.query<WorkerRow>(
-        `select w.id, w.full_name, w.status, w.version, w.functions, w.cpf,
+        `select w.id, w.full_name, w.status, w.version, w.functions, w.cpf, w.scale_name,
                 coalesce((select array_agg(department_key order by department_key) from app.worker_departments where worker_id = w.id), '{}') as departments
            from app.workers w where w.id=$1 for update`,
         [id]
@@ -101,7 +102,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       const approveOnSave = before.status === "pending" || before.status === "rejected";
       const status: WorkerStatus = approveOnSave ? "active" : raw.active === undefined ? before.status : raw.active ? "active" : "inactive";
 
-      await updateWorkerFicha(client, id, input, { status, resubmitted: false, authorId: author.id });
+      // O banco pode trocar o nome na escala (automático ou nome completo quando repete): o Dedo-duro grava o que ficou.
+      const scaleName = await updateWorkerFicha(client, id, input, { status, resubmitted: false, authorId: author.id });
       let accessNote = "";
       if (approveOnSave) {
         const today = todayInSaoPaulo();
@@ -135,8 +137,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         entityType: "worker",
         entityId: id,
         details: `${input.full_name}${accessNote}`,
-        before: { status: before.status, departments: before.departments, functions: before.functions },
-        after: { status, departments: input.departments, functions: input.functions }
+        before: { status: before.status, departments: before.departments, functions: before.functions, scale_name: before.scale_name },
+        after: { status, departments: input.departments, functions: input.functions, scale_name: scaleName }
       }, client);
       return { status, approved: approveOnSave, linkedExisting: approveOnSave && !createdAuthUserId && Boolean(accessNote) };
     });

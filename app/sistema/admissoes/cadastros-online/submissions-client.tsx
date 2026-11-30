@@ -24,7 +24,9 @@ function toForm(payload: SubmissionPayload, existing?: ExistingFicha): FichaValu
     marital_status: ficha.marital_status || null,
     profession: ficha.profession || null,
     address: ficha.address || null,
-    filled_date: ficha.filled_date || null
+    filled_date: ficha.filled_date || null,
+    // Ficha existente: o nome na escala continua o que está gravado (o envio online não traz esse campo).
+    scale_name: existing?.scale_name ?? null
   };
 }
 

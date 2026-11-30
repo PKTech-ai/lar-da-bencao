@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { formatPersonName } from "@/lib/person-name";
+import { defaultScaleName, formatPersonName } from "@/lib/person-name";
+
+/** Mesmos casos conferidos no banco (app.scale_name_default) em tests/integration/database.test.ts. */
+const SCALE_NAME_CASES: [string, string][] = [
+  ["Adalberto Flandes Luciano", "Adalberto Luciano"],
+  ["Maria de Jesus", "Maria de Jesus"],
+  ["Ana Maria da Silva", "Ana da Silva"],
+  ["João Paulo dos Santos Filho", "João dos Santos Filho"],
+  ["Carlos Alberto Souza Júnior", "Carlos Souza Júnior"],
+  ["João Silva Filho", "João Silva Filho"],
+  ["Pedro II de Alcântara", "Pedro de Alcântara"],
+  ["Ana Claudia M Silva", "Ana Silva"],
+  ["Washington Barbosa", "Washington Barbosa"],
+  ["Cleide", "Cleide"],
+  ["  Lucivânia   de Sena Ferreira dos Santos ", "Lucivânia dos Santos"]
+];
 
 describe("padrão de escrita de nomes", () => {
   it("inicial maiúscula em cada palavra e preposições em minúsculas", () => {
@@ -22,5 +37,11 @@ describe("padrão de escrita de nomes", () => {
     expect(formatPersonName("  Maria   do  Socorro ")).toBe("Maria do Socorro");
     expect(formatPersonName("Washington Barbosa")).toBe("Washington Barbosa");
     expect(formatPersonName("E Silva")).toBe("E Silva");
+  });
+});
+
+describe("nome na escala automático", () => {
+  it("primeiro e último nome, com partícula e sufixo", () => {
+    for (const [full, scale] of SCALE_NAME_CASES) expect(defaultScaleName(full)).toBe(scale);
   });
 });

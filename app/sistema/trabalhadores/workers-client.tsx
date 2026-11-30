@@ -8,7 +8,7 @@ import { formatMoney } from "@/lib/resources/types";
 import { workerStatusLabel, workerStatusTone, type WorkerStatus } from "@/lib/worker-constants";
 
 type WorkerRow = {
-  id: string; full_name: string; phone: string | null; status: WorkerStatus; functions: string[];
+  id: string; full_name: string; scale_name: string | null; phone: string | null; status: WorkerStatus; functions: string[];
   departments: string[]; origin_department: string | null; requested_at: string; version: number;
   contribution_cents: string | number | null; contribution_due_day: number | null;
 };
@@ -139,15 +139,13 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
       {message ? <div className="success" role="status">{message}</div> : null}
       {creating ? (
         <section className="card" ref={focus}>
-          <h2>Nova ficha de trabalhador</h2>
-          <WorkerFichaForm departments={departments} originOptions={originOptions} busy={busy} submitLabel="Enviar para aprovação" onSubmit={create} onCancel={() => setCreating(false)}
+          <WorkerFichaForm title="Nova ficha de trabalhador" departments={departments} originOptions={originOptions} busy={busy} submitLabel="Enviar para aprovação" onSubmit={create} onCancel={() => setCreating(false)}
             notice="Ao salvar, o trabalhador ficará PENDENTE — AGUARDANDO DIRETORIA. Ele não poderá ser escalado nem considerado ativo antes da aprovação." />
         </section>
       ) : null}
       {editing ? (
         <section className="card" ref={focus}>
-          <h2>Editar ficha — {editing.full_name}</h2>
-          <WorkerFichaForm key={editing.id} departments={departments} initial={editing} busy={busy} notice={editNotice}
+          <WorkerFichaForm key={editing.id} title={`Editar ficha — ${editing.full_name}`} departments={departments} initial={editing} busy={busy} notice={editNotice}
             submitLabel="Salvar ficha" onSubmit={update} onCancel={() => setEditing(null)} />
         </section>
       ) : null}
@@ -158,6 +156,7 @@ export function WorkersClient({ departments, originOptions, updateScope, canEdit
             <span className={`status ${workerStatusTone[current.status]}`}>{workerStatusLabel[current.status]}</span>
           </div>
           <dl className="details-list">
+            <div><dt>Nome na escala</dt><dd>{current.scale_name || "—"}</dd></div>
             <div><dt>Telefone</dt><dd>{current.phone || "—"}</dd></div>
             <div><dt>Departamentos</dt><dd>{current.departments.map(label).join(", ") || "—"}</dd></div>
             <div><dt>Solicitante</dt><dd>{current.origin_department ? label(current.origin_department) : "—"}</dd></div>

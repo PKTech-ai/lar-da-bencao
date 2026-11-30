@@ -77,7 +77,7 @@ export default async function PrintScalePage({ searchParams }: { searchParams: P
 
   const [names, coordinators, contact, recessDates, culto] = await Promise.all([
     query<{ ref: string; label: string; reference: string | null }>(
-      `select 'w:' || id as ref, full_name as label, null::text as reference from app.workers
+      `select 'w:' || id as ref, coalesce(scale_name, full_name) as label, null::text as reference from app.workers
         where id in (select worker_id from app.scale_assignments where scale_month_id = $1 and worker_id is not null)
        union all
        select 's:' || id, full_name || ' (EXT.)', null from app.speakers

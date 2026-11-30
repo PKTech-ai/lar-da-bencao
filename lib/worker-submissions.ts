@@ -157,7 +157,7 @@ export function suggestMatches(payload: Pick<SubmissionPayload, "full_name" | "b
 
 /** Ficha existente, no formato devolvido por GET /api/workers/[id]. */
 export type ExistingFicha = {
-  full_name: string; cpf?: string | null; email: string | null; phone: string | null; birth_date: string | Date | null;
+  full_name: string; scale_name?: string | null; cpf?: string | null; email: string | null; phone: string | null; birth_date: string | Date | null;
   naturality: string | null; marital_status: string | null; profession: string | null; address: string | null;
   filled_date: string | Date | null; volunteer_service: string; accepts_volunteer_law: boolean; image_authorization: boolean;
   functions: string[]; available_days: number[]; departments: string[]; notes: string;

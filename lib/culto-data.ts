@@ -29,7 +29,7 @@ type Row = {
 
 export async function loadCultoYear(year: number, db: Db = pool): Promise<CultoMonth[]> {
   const rows = await db.query<Row>(
-    `select c.month, c.host_name, c.leader_id, c.speaker_id, l.full_name as leader_name, s.full_name as speaker_name, c.deleted_at, c.version
+    `select c.month, c.host_name, c.leader_id, c.speaker_id, coalesce(l.scale_name, l.full_name) as leader_name, coalesce(s.scale_name, s.full_name) as speaker_name, c.deleted_at, c.version
        from app.culto_lar_months c
        left join app.workers l on l.id = c.leader_id
        left join app.workers s on s.id = c.speaker_id
@@ -62,9 +62,9 @@ export type CultoOption = { id: string; name: string };
 /** Trabalhadores ativos da Doutrina que podem dirigir (funções de dirigente) e expor (expositor ou palestrante). */
 export async function cultoOptions(db: Db = pool) {
   const rows = await db.query<{ id: string; name: string; functions: string[] }>(
-    `select w.id, w.full_name as name, w.functions from app.workers w
+    `select w.id, coalesce(w.scale_name, w.full_name) as name, w.functions from app.workers w
        join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina'
-      where w.status = 'active' order by w.full_name`
+      where w.status = 'active' order by name, w.full_name`
   );
   const pick = (role: CultoRole): CultoOption[] => rows.rows.filter((w) => cultoEligible(role, w.functions)).map(({ id, name }) => ({ id, name }));
   return { leader: pick("leader"), speaker: pick("speaker") };

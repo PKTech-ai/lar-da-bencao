@@ -316,6 +316,10 @@ input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible
 .details-grid dd { margin: 2px 0 0; font-weight: 600; }
 .check-inline input { width: 20px; min-height: 20px; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+/* Ficha do trabalhador: "Nome na escala" ao lado do título. */
+.ficha-head h2 { margin: 0; }
+.ficha-scale-name { width: min(100%, 360px); margin-left: auto; font-weight: 600; }
+.ficha-scale-name .small { font-weight: 400; }
 .filters { display: grid; grid-template-columns: 1.5fr repeat(4, minmax(130px, .7fr)); gap: 10px; margin: 16px 0; align-items: end; }
 .filters > .row-actions { grid-column: span 2; }
 .filters > p { margin: 0 0 11px; }

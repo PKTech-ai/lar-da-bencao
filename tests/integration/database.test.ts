@@ -940,4 +940,39 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect(houseIds).toContain(doutrinaWorker);
     expect(houseIds).toContain(infanciaWorker);
   });
+  it("nome na escala: automático igual ao da ficha, sem repetir, e o digitado é respeitado", async () => {
+    const { defaultScaleName } = await import("@/lib/person-name");
+    // Mesmos casos de lib/person-name.test.ts: a regra do banco (que grava) e a da ficha (que mostra) batem.
+    const names = [
+      "Adalberto Flandes Luciano", "Maria de Jesus", "Ana Maria da Silva", "João Paulo dos Santos Filho",
+      "Carlos Alberto Souza Júnior", "João Silva Filho", "Pedro II de Alcântara", "Ana Claudia M Silva",
+      "Washington Barbosa", "Cleide", "  Lucivânia   de Sena Ferreira dos Santos "
+    ];
+    for (const name of names) {
+      const row = await query<{ scale: string }>("select app.scale_name_default($1) as scale", [name]);
+      expect(row.rows[0].scale).toBe(defaultScaleName(name));
+    }
+
+    const tag = randomUUID().slice(0, 6);
+    const insert = async (fullName: string, scaleName: string | null) => (await query<{ id: string; scale_name: string }>(
+      "insert into app.workers (full_name, status, scale_name) values ($1,'active',$2) returning id, scale_name", [fullName, scaleName]
+    )).rows[0];
+    const first = await insert(`Zeca${tag} Meio Fim${tag}`, null);
+    expect(first.scale_name).toBe(`Zeca${tag} Fim${tag}`);
+    // Mesmo nome automático de outro trabalhador: fica o nome completo (também quando a ficha manda o automático).
+    const second = await insert(`Zeca${tag} Outro Fim${tag}`, `Zeca${tag} Fim${tag}`);
+    expect(second.scale_name).toBe(`Zeca${tag} Outro Fim${tag}`);
+    const typed = await insert(`Roberto${tag} Carlos Lima`, "  Beto   da Doutrina ");
+    expect(typed.scale_name).toBe("Beto da Doutrina");
+
+    // Em branco volta ao automático; mudar só a situação não mexe no nome.
+    const cleared = await query<{ scale_name: string }>("update app.workers set scale_name = '' where id = $1 returning scale_name", [typed.id]);
+    expect(cleared.rows[0].scale_name).toBe(`Roberto${tag} Lima`);
+    await query("update app.workers set scale_name = 'Robertinho' where id = $1", [typed.id]);
+    const status = await query<{ scale_name: string }>("update app.workers set status = 'inactive' where id = $1 returning scale_name", [typed.id]);
+    expect(status.rows[0].scale_name).toBe("Robertinho");
+    // Corrigir o nome completo com o nome na escala digitado: o digitado continua.
+    const renamed = await query<{ scale_name: string }>("update app.workers set full_name = $2, scale_name = scale_name where id = $1 returning scale_name", [typed.id, `Roberto${tag} Carlos Lima Neto`]);
+    expect(renamed.rows[0].scale_name).toBe("Robertinho");
+  });
 });

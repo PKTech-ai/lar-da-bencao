@@ -214,8 +214,7 @@ export function AdmissionsClient({ departments, canDecide, canEditFicha }: { dep
 
       {editing ? (
         <section className="card">
-          <h2>Editar ficha — {editing.full_name}</h2>
-          <WorkerFichaForm key={editing.id} departments={departments} initial={editing} busy={busy}
+          <WorkerFichaForm key={editing.id} title={`Editar ficha — ${editing.full_name}`} departments={departments} initial={editing} busy={busy}
             notice={editing.status === "pending" || editing.status === "rejected"
               ? "Esta ficha ainda não está aprovada. Ao salvar, ela é aprovada e o trabalhador fica ativo."
               : "Ficha aprovada: você pode corrigir os dados. Ao salvar, ela continua aprovada."}
