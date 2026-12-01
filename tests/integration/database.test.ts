@@ -783,6 +783,25 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect((await reconcile.POST(json("POST", { line_id: fee.id, action: "ignore", reason: "Tarifa lançada no mês seguinte." }))).status).toBe(200);
     const after = (await (await statement.GET(json("GET", undefined, `https://app.test/x?month=${month}`))).json()).lines;
     expect(after.map((l: { status: string }) => l.status).sort()).toEqual(["ignored", "matched"]);
+
+    // Excluir o extrato do mês apaga as linhas (e a conciliação) e libera importar de novo, até em outro formato.
+    const monthUrl = `https://app.test/x?month=${month}`;
+    const removed = await statement.DELETE(json("DELETE", undefined, monthUrl));
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toMatchObject({ lines: 2, matched: 1, ignored: 1, files: ["extrato.csv"] });
+    expect((await (await statement.GET(json("GET", undefined, monthUrl))).json()).lines).toEqual([]);
+    expect((await statement.DELETE(json("DELETE", undefined, monthUrl))).status).toBe(404);
+    const ofx = `<OFX><STMTTRN><DTPOSTED>${month.replace("-", "")}10<TRNAMT>1250.00<MEMO>Doação PIX<FITID>A1</STMTTRN></OFX>`;
+    const reimported = await statement.POST(json("POST", { reference_month: month, filename: "extrato.ofx", format: "OFX", content: ofx }));
+    expect(reimported.status).toBe(201);
+    expect(await reimported.json()).toMatchObject({ imported: 1, repeated: 0 });
+    const audit = await query("select 1 from app.audit_events where action = 'Exclusão de extrato bancário' and details like $1", [`${month} · extrato.csv%`]);
+    expect(audit.rowCount).toBe(1);
+    // Caixa fechado (liberado ao Conselho Fiscal) não deixa excluir.
+    await owner((client) => client.query("insert into app.treasury_months (reference_month, status) values ($1, 'Fechado') on conflict (reference_month) do update set status = 'Fechado'", [month]));
+    const closed = await statement.DELETE(json("DELETE", undefined, monthUrl));
+    expect(closed.status).toBe(409);
+    expect((await closed.json()).code).toBe("MONTH_CLOSED");
   });
 
   it("whatsapp: só entra na fila com consentimento e o envio é registrado", async () => {

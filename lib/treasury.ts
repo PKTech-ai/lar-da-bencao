@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import type { Actor } from "@/lib/auth";
+import { discard } from "@/lib/attachment-maintenance";
 import { appendAudit } from "@/lib/audit";
 import { dbPool, query, transaction } from "@/lib/db";
 import { AppError } from "@/lib/errors";
@@ -373,6 +374,49 @@ export async function importStatement(actor: Actor, body: unknown) {
       details: `${input.filename} · ${input.reference_month} · ${imported} linha(s) importada(s) · ${repeated} repetida(s) · ${outside.length} fora do mês`
     }, client);
     return { id: statement.rows[0].id, imported, repeated, outside: outside.length };
+  });
+}
+
+/**
+ * Exclui o extrato importado do mês (todos os arquivos, linhas e o arquivo original anexado) para importar
+ * de novo. Os lançamentos do caixa não mudam; só a conciliação das linhas se perde. Caixa fechado não deixa.
+ */
+export async function deleteStatement(actor: Actor, month: string) {
+  monthSchema.parse(month);
+  return transaction(async (client) => {
+    const statements = await client.query<{ id: string; filename: string }>(
+      "select id, filename from app.bank_statements where reference_month = $1 order by imported_at for update",
+      [month]
+    );
+    if (!statements.rowCount) throw new AppError("Nenhum extrato importado para este mês.", 404, "NOT_FOUND");
+    if (await monthStatus(client, month) !== "Aberto") {
+      throw new AppError(
+        `O caixa de ${month.split("-").reverse().join("/")} está fechado e já foi liberado ao Conselho Fiscal. Reabra o caixa do mês para excluir o extrato.`,
+        409, "MONTH_CLOSED"
+      );
+    }
+    const ids = statements.rows.map((row) => row.id);
+    const counts = await client.query<{ lines: number; matched: number; ignored: number }>(
+      `select count(*)::int as lines, count(*) filter (where status = 'matched')::int as matched, count(*) filter (where status = 'ignored')::int as ignored
+         from app.bank_statement_lines where statement_id = any($1::uuid[])`,
+      [ids]
+    );
+    const { lines, matched, ignored } = counts.rows[0];
+    await client.query("delete from app.bank_statement_lines where statement_id = any($1::uuid[])", [ids]);
+    // O arquivo original fica anexado ao extrato (owner_type bank_statement); o binário sai e o registro fica para auditoria.
+    const files = await client.query<{ id: string }>(
+      "select id from app.attachments where owner_type = 'bank_statement' and owner_id = any($1::text[]) and status <> 'deleted' for update",
+      [ids]
+    );
+    await discard(client, files.rows.map((row) => row.id));
+    await client.query("delete from app.bank_statements where id = any($1::uuid[])", [ids]);
+    const filenames = [...new Set(statements.rows.map((row) => row.filename))];
+    await appendAudit(actor, {
+      category: "Exclusão", action: "Exclusão de extrato bancário", module: MODULE, section: "Extrato e Conciliação",
+      entityType: "tesouraria-extrato", entityId: ids[0],
+      details: `${month} · ${filenames.join(", ")} · ${lines} linha(s) excluída(s) · ${matched} conciliada(s) · ${ignored} fora da conciliação`
+    }, client);
+    return { lines, matched, ignored, files: filenames };
   });
 }
 

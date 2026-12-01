@@ -133,12 +133,32 @@ export function TreasuryMonthPanel() {
 export function TreasuryStatementPanel() {
   const [month, setMonth] = useState(thisMonth());
   const [lines, setLines] = useState<Line[]>([]);
+  const [canDelete, setCanDelete] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(() => api<{ lines: Line[] }>(`/api/tesouraria/extrato?month=${month}`).then((b) => setLines(b.lines)).catch((e: Error) => setError(e.message)), [month]);
+  const load = useCallback(() => api<{ lines: Line[]; capabilities: { delete: boolean } }>(`/api/tesouraria/extrato?month=${month}`)
+    .then((b) => { setLines(b.lines); setCanDelete(b.capabilities.delete); })
+    .catch((e: Error) => setError(e.message)), [month]);
   useEffect(() => { void load(); }, [load]);
+
+  function removeStatement() {
+    const files = [...new Set(lines.map((l) => l.filename))].join(", ");
+    const matched = lines.filter((l) => l.status === "matched").length;
+    const ignored = lines.filter((l) => l.status === "ignored").length;
+    const decided = [matched ? `${matched} conciliada(s)` : "", ignored ? `${ignored} deixada(s) fora` : ""].filter(Boolean).join(" e ");
+    if (!window.confirm(
+      `Excluir o extrato de ${monthLabel(month)} (${files})?\n\n`
+      + `As ${lines.length} linha(s) e o arquivo original saem do sistema${decided ? `, inclusive ${decided}, que perdem essa marcação` : ""}. `
+      + "Os lançamentos do caixa não mudam.\n\nDepois você pode importar o extrato de novo."
+    )) return;
+    setBusy(true); setError(""); setMessage("");
+    void api<{ lines: number }>(`/api/tesouraria/extrato?month=${month}`, { method: "DELETE" })
+      .then(async (result) => { await load(); setMessage(`Extrato de ${monthLabel(month)} excluído: ${result.lines} linha(s) removida(s). Já pode importar de novo.`); })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  }
 
   async function importFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -187,6 +207,7 @@ export function TreasuryStatementPanel() {
           <label>Mês<input type="month" value={month} onChange={(e) => setMonth(e.target.value)} /></label>
           <label>Importar extrato (OFX, CSV ou PDF)<input type="file" accept=".ofx,.csv,.pdf,text/csv,application/pdf" onChange={(e) => void importFile(e)} disabled={busy} /></label>
           <button type="button" className="button" onClick={() => window.print()}>⎙ Imprimir</button>
+          {canDelete && lines.length ? <button type="button" className="button danger" onClick={removeStatement} disabled={busy}>🗑 Excluir extrato</button> : null}
         </div>
         <p className="small muted">Linhas repetidas (mesmo dia, valor e histórico) não entram duas vezes. A conciliação sugere lançamentos do banco com o mesmo valor, até cinco dias de diferença.</p>
       </section>
