@@ -9,6 +9,8 @@ import { brDate, formatMoney } from "@/lib/resources/types";
 export type StatementLine = {
   id: string; line_date: string; description: string; amount_cents: string; document: string; status: string;
   entry_id: string | null; contribution_id: string | null; reason: string; filename: string; format: string;
+  /** Início de histórico da regra que conciliou a linha (lote com "Lembrar" ou importação). */
+  rule_pattern: string | null;
   linked: { kind: "entry"; date: string; description: string; account: string } | { kind: "contribution"; worker: string; month: string } | null;
   suggestions: { id: string; entry_date: string; description: string; amount_cents: string; nature: string }[] | null;
 };

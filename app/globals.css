@@ -1200,3 +1200,16 @@ a.pn-kpi:hover { border-color: var(--border-soft); background: var(--surface-hov
   .statement-dialog > div { padding: 16px; }
   .statement-dialog .filters { grid-template-columns: 1fr; }
 }
+/* Lote e regras do extrato */
+.statement-batch-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; font-size: 14px; }
+.statement-batch-list li { display: flex; justify-content: space-between; gap: 12px; }
+.statement-batch-list li span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.form-stack > .statement-rule-box { display: grid; gap: 10px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; }
+.statement-rule-box p { margin: 0; }
+.statement-rule-box > label.check-inline { font-weight: 600; }
+.statement-rules { display: grid; gap: 12px; }
+.statement-rules > summary { cursor: pointer; font-weight: 700; }
+.statement-rules > p { margin: 0; }
+.statement-rules .quick-item { cursor: default; flex-wrap: wrap; }
+.statement-rules .quick-item b { font-weight: 700; overflow-wrap: anywhere; }
+.statement-rule-edit { padding: 12px; border: 1px solid var(--line); border-radius: 12px; }

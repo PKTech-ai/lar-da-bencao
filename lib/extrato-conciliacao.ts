@@ -34,6 +34,56 @@ export function guessAccount(description: string, amountCents: number) {
   return "";
 }
 
+/** Histórico para comparar com a regra: sem acento, minúsculo, espaços simples. */
+export function historyKey(text: string) {
+  return text.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/** A regra vale para a linha cujo histórico começa com o início guardado (na mesma direção: entrada ou saída). */
+export function ruleMatches(patternKey: string, description: string) {
+  return patternKey.length >= 4 && historyKey(description).startsWith(patternKey);
+}
+
+/**
+ * Início comum dos históricos do lote, em palavras (até 4), para sugerir a regra:
+ * "Tarifa Pix Recebido…" e "Tarifa Pix Enviado…" sugerem "Tarifa Pix".
+ */
+export function commonStart(descriptions: readonly string[]) {
+  if (!descriptions.length) return "";
+  const words = descriptions.map((d) => d.trim().split(/\s+/));
+  const first = words[0];
+  let size = 0;
+  while (size < Math.min(4, first.length) && words.every((w) => w[size] !== undefined && historyKey(w[size]) === historyKey(first[size]))) size += 1;
+  const start = first.slice(0, size);
+  while (start.length && !/[\p{L}\p{N}]/u.test(start[start.length - 1])) start.pop();
+  return start.join(" ");
+}
+
+/** Palavras que todo Pix, transferência ou pagamento tem: uma regra só com elas pegaria todos (inclusive contribuições). */
+const GENERIC_WORDS = new Set([
+  "pix", "recebido", "recebida", "enviado", "enviada", "ted", "doc", "transf", "transferencia", "pagamento", "pagto", "pgto", "pag",
+  "boleto", "titulo", "deposito", "dep", "credito", "debito", "cr", "db", "saque", "compra", "cartao", "online", "rem", "qr", "code",
+  "de", "da", "do", "dos", "das", "em", "conta", "e"
+]);
+
+/** A regra seria genérica demais (ex.: "Pix - Enviado", "TED 03/11"): fica proibida. */
+export function genericPattern(pattern: string) {
+  const words = historyKey(pattern).split(/[^a-z0-9]+/).filter(Boolean);
+  return words.length > 0 && words.every((word) => GENERIC_WORDS.has(word) || /^\d+$/.test(word));
+}
+
+/**
+ * Começo de histórico sugerido para a regra: o que foi digitado na busca, quando todas as linhas começam com ele
+ * ("tarifa pi" → "Tarifa Pix", em palavras inteiras e escrito como no extrato); senão, o começo comum das linhas.
+ */
+export function suggestedPattern(descriptions: readonly string[], search: string) {
+  const typed = historyKey(search);
+  if (descriptions.length && typed.length >= 4 && descriptions.every((d) => historyKey(d).startsWith(typed))) {
+    return descriptions[0].trim().split(/\s+/).slice(0, typed.split(" ").length).join(" ");
+  }
+  return commonStart(descriptions);
+}
+
 const NOT_NAME = new Set([
   "PIX", "RECEBIDO", "RECEBIDA", "ENVIADO", "ENVIADA", "TED", "DOC", "TRANSF", "TRANSFERENCIA", "PAGAMENTO", "PAGTO", "PGTO",
   "CREDITO", "DEBITO", "DEPOSITO", "ONLINE", "REM", "DEP", "CR", "DB", "DE", "DA", "DO", "DOS", "DAS", "E", "SALDO", "QR", "CODE"

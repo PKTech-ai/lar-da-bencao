@@ -892,6 +892,137 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect(audit.rowCount).toBe(2);
   });
 
+  it("extrato bancário: lança em lote, guarda a regra e o próximo extrato entra conciliado sozinho", async () => {
+    const statement = await import("@/app/api/tesouraria/extrato/route");
+    const reconcile = await import("@/app/api/tesouraria/conciliacao/route");
+    const rulesRoute = await import("@/app/api/tesouraria/regras/route");
+    const resource = await import("@/app/api/r/[resource]/route");
+    current.actor = await createActor("tesoureiro");
+    // Anos 2000 (os outros testes do caixa usam 19xx e 2010s). Três meses seguidos.
+    const year = 2000 + Math.floor(Math.random() * 10);
+    const first = 1 + Math.floor(Math.random() * 10);
+    const [monthA, monthB, monthC] = [0, 1, 2].map((i) => `${year}-${String(first + i).padStart(2, "0")}`);
+    const tag = randomUUID().slice(0, 6).toUpperCase();
+    const fee = `Tarifa Lote ${tag}`;
+    const csv = (month: string, rows: string[][]) => ["Data;Histórico;Valor;Documento",
+      ...rows.map(([day, text, value, doc]) => `${day}/${month.slice(5)}/${month.slice(0, 4)};${text};${value};${doc}`)].join("\n");
+    const importCsv = async (month: string, rows: string[][]) => {
+      const response = await statement.POST(json("POST", { reference_month: month, filename: "extrato.csv", format: "CSV", content: csv(month, rows) }));
+      expect(response.status).toBe(201);
+      return response.json();
+    };
+    const linesOf = async (month: string) => (await (await statement.GET(json("GET", undefined, `https://app.test/x?month=${month}`))).json());
+    const byDoc = (body: { lines: { document: string }[] }, doc: string) => body.lines.find((l) => l.document === doc) as unknown as
+      { id: string; status: string; entry_id: string | null; rule_pattern: string | null; description: string };
+    const bankEntry = (date: string, cents: number) => resource.POST(json("POST", { entry_date: date, account_code: "2.12.02", description: `Lançada antes ${tag}`,
+      amount_cents: cents, cost_center: "Institucional / Administração", payment_method: "Débito em Conta", fund_source: "Banco", reference: "", notes: "" }),
+    { params: Promise.resolve({ resource: "tesouraria-lancamentos" }) });
+    const choice = { account_code: "2.12.02", cost_center: "Institucional / Administração", payment_method: "Débito em Conta" };
+    const batch = (ids: string[], extra: object = {}) => reconcile.POST(json("POST", { action: "batch", line_ids: ids, entry: choice, ...extra }));
+
+    // Mês A: três tarifas, uma tarifa que já tem lançamento igual (sugestão), uma compra e uma entrada.
+    expect((await bankEntry(`${monthA}-05`, 400)).status).toBe(201);
+    await importCsv(monthA, [
+      ["03", `${fee} Recebido`, "-1,50", `A1${tag}`], ["04", `${fee} Enviado`, "-2,00", `A2${tag}`], ["06", `${fee} Recebido`, "-3,00", `A3${tag}`],
+      ["05", `${fee} Enviado`, "-4,00", `A4${tag}`], ["07", `Compra mercado ${tag}`, "-80,00", `A5${tag}`], ["08", `Pix - Recebido FULANO ${tag}`, "100,00", `A6${tag}`]
+    ]);
+    const a = await linesOf(monthA);
+    const [a1, a2, a3, a4, , a6] = [1, 2, 3, 4, 5, 6].map((n) => byDoc(a, `A${n}${tag}`));
+    expect(a4.status).toBe("pending");
+
+    // Entrada e saída não vão juntas; saída não vira receita; a linha com lançamento igual vai pela sugestão.
+    expect((await batch([a1.id, a6.id])).status).toBe(400);
+    expect((await reconcile.POST(json("POST", { action: "batch", line_ids: [a1.id], entry: { ...choice, account_code: "1.04.01" } }))).status).toBe(400);
+    expect((await reconcile.POST(json("POST", { action: "batch", line_ids: [a6.id], entry: { ...choice, account_code: "1.01.01" } }))).status).toBe(400);
+    const withSuggestion = await batch([a1.id, a4.id]);
+    expect(withSuggestion.status).toBe(409);
+    expect((await withSuggestion.json()).code).toBe("HAS_SUGGESTION");
+    // Regra curta demais não passa (e nada é lançado).
+    expect((await batch([a1.id], { rule: { pattern: "Ta" } })).status).toBe(400);
+
+    // O lote: cada linha vira o seu lançamento (data, valor, histórico, documento, origem Banco), conciliado e marcado pela regra.
+    const done = await batch([a1.id, a2.id, a3.id], { rule: { pattern: `  ${fee}  ` } });
+    expect(done.status).toBe(200);
+    expect(await done.json()).toMatchObject({ launched: 3, total_cents: 650, account: "2.12.02 — Tarifas de Maquininha / PIX", rule: { pattern: fee, matched: 3 } });
+    const entries = await query(
+      `select to_char(e.entry_date,'YYYY-MM-DD') as entry_date, e.amount_cents::text, e.description, e.fund_source, e.reference, e.payment_method
+         from app.bank_statement_lines l join app.treasury_entries e on e.id = l.entry_id where l.id = any($1::uuid[]) order by e.entry_date`, [[a1.id, a2.id, a3.id]]
+    );
+    expect(entries.rows).toEqual([
+      { entry_date: `${monthA}-03`, amount_cents: "150", description: `${fee} Recebido`, fund_source: "Banco", reference: `A1${tag}`, payment_method: "Débito em Conta" },
+      { entry_date: `${monthA}-04`, amount_cents: "200", description: `${fee} Enviado`, fund_source: "Banco", reference: `A2${tag}`, payment_method: "Débito em Conta" },
+      { entry_date: `${monthA}-06`, amount_cents: "300", description: `${fee} Recebido`, fund_source: "Banco", reference: `A3${tag}`, payment_method: "Débito em Conta" }
+    ]);
+    expect(byDoc(await linesOf(monthA), `A2${tag}`)).toMatchObject({ status: "matched", rule_pattern: fee });
+    // Linha já decidida não entra em outro lote.
+    expect((await batch([a1.id])).status).toBe(409);
+    const listed = await (await rulesRoute.GET()).json();
+    const rule = listed.rules.find((r: { pattern: string }) => r.pattern === fee);
+    expect(rule).toMatchObject({ direction: "out", account_code: "2.12.02", uses: 3 });
+
+    // Mês B: ao importar, as tarifas (em maiúsculas também) entram lançadas e conciliadas sozinhas; a que tem lançamento igual
+    // fica para a sugestão; uma entrada com o mesmo começo não pega a regra de saída.
+    expect((await bankEntry(`${monthB}-09`, 900)).status).toBe(201);
+    const imported = await importCsv(monthB, [
+      ["02", `${fee} Recebido`, "-1,50", `B1${tag}`], ["03", `${fee.toUpperCase()} ENVIADO`, "-2,50", `B2${tag}`],
+      ["09", `${fee} Enviado`, "-9,00", `B3${tag}`], ["10", `${fee} estorno`, "1,50", `B4${tag}`]
+    ]);
+    expect(imported.ruled).toMatchObject({ applied: 2, skipped: 1, total_cents: 400, reason: "" });
+    const b = await linesOf(monthB);
+    expect(byDoc(b, `B1${tag}`)).toMatchObject({ status: "matched", rule_pattern: fee });
+    expect(byDoc(b, `B2${tag}`)).toMatchObject({ status: "matched", rule_pattern: fee });
+    expect(byDoc(b, `B3${tag}`).status).toBe("pending");
+    expect(byDoc(b, `B4${tag}`).status).toBe("pending");
+    const byRule = await query("select 1 from app.audit_events where action = 'Conciliação de extrato bancário' and details like $1", [`%pela regra “${fee}”%`]);
+    expect(byRule.rowCount).toBe(2);
+
+    // Desfazer solta a linha; aplicar de novo não lança outra vez (o lançamento dela continua e vira a sugestão).
+    const b1 = byDoc(b, `B1${tag}`);
+    expect((await reconcile.POST(json("POST", { line_id: b1.id, action: "undo" }))).status).toBe(200);
+    const again = await rulesRoute.POST(json("POST", { action: "apply", month: monthB }));
+    expect(await again.json()).toMatchObject({ applied: 0, skipped: 2 });
+    expect(byDoc(await linesOf(monthB), `B1${tag}`)).toMatchObject({ status: "pending", rule_pattern: null });
+
+    // Com o caixa do mês fechado, a regra não lança nada.
+    await owner((client) => client.query("insert into app.treasury_months (reference_month, status) values ($1, 'Fechado') on conflict (reference_month) do update set status = 'Fechado'", [monthC]));
+    const closed = await importCsv(monthC, [["04", `${fee} Recebido`, "-1,50", `C1${tag}`]]);
+    expect(closed.ruled).toMatchObject({ applied: 0, reason: "closed" });
+    expect(byDoc(await linesOf(monthC), `C1${tag}`).status).toBe("pending");
+
+    // Regra cuja conta foi desativada: a linha fica a conciliar e as outras seguem (o Dedo-duro continua íntegro).
+    const extra = `Taxa Extra ${tag}`;
+    const saved = await rulesRoute.POST(json("POST", { action: "save", pattern: extra, direction: "out", ...choice, account_code: "2.12.01" }));
+    expect(saved.status).toBe(200);
+    const extraId = (await saved.json()).id;
+    await owner((client) => client.query("update app.financial_accounts set active = false where code = '2.12.01'"));
+    try {
+      const failed = await importCsv(monthA, [["09", `${extra} mensal`, "-7,00", `A7${tag}`]]);
+      expect(failed.ruled).toMatchObject({ applied: 0, skipped: 2 });
+      expect(byDoc(await linesOf(monthA), `A7${tag}`)).toMatchObject({ status: "pending", entry_id: null });
+    } finally {
+      await owner((client) => client.query("update app.financial_accounts set active = true where code = '2.12.01'"));
+    }
+    expect((await rulesRoute.POST(json("POST", { action: "delete", id: extraId }))).status).toBe(200);
+
+    // Mudar a regra: outra conta; começo curto e contribuição mensal não passam; o mesmo começo não vira regra repetida.
+    expect((await rulesRoute.POST(json("POST", { action: "save", id: rule.id, pattern: fee, ...choice, account_code: "2.12.01" }))).status).toBe(200);
+    expect((await rulesRoute.POST(json("POST", { action: "save", id: rule.id, pattern: "Tar", ...choice }))).status).toBe(400);
+    expect((await rulesRoute.POST(json("POST", { action: "save", pattern: `Pix ${tag}`, direction: "in", ...choice, account_code: "1.01.01" }))).status).toBe(400);
+    expect((await rulesRoute.POST(json("POST", { action: "save", pattern: "Pix - Recebido", direction: "in", ...choice, account_code: "1.04.02" }))).status).toBe(400);
+    expect((await rulesRoute.POST(json("POST", { action: "save", pattern: fee.toLowerCase(), direction: "out", ...choice }))).status).toBe(200);
+    const changed = (await (await rulesRoute.GET()).json()).rules.filter((r: { pattern: string }) => r.pattern.toLowerCase() === fee.toLowerCase());
+    expect(changed).toHaveLength(1);
+    expect(changed[0]).toMatchObject({ id: rule.id, account_code: "2.12.02" });
+
+    // Apagar a regra: o que ela lançou e conciliou continua, só perde a marca.
+    expect((await rulesRoute.POST(json("POST", { action: "delete", id: rule.id }))).status).toBe(200);
+    expect(byDoc(await linesOf(monthA), `A1${tag}`)).toMatchObject({ status: "matched", rule_pattern: null, entry_id: expect.any(String) });
+    const audit = await query<{ action: string }>("select action from app.audit_events where entity_type = 'tesouraria-extrato-regra' and entity_id = $1 order by sequence", [rule.id]);
+    expect(audit.rows.map((r) => r.action)).toEqual(
+      ["Regra do extrato criada", "Regra do extrato alterada", "Regra do extrato alterada", "Regra do extrato apagada"]
+    );
+  });
+
   it("whatsapp: só entra na fila com consentimento e o envio é registrado", async () => {
     const queue = await import("@/app/api/whatsapp/route");
     const item = await import("@/app/api/whatsapp/[id]/route");

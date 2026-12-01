@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { BatchDialog, ruledText, StatementRulesPanel, type RuledResult, type StatementRule } from "@/components/modules/extrato-lote";
 import { LinkLineDialog, linkedText, type StatementLine } from "@/components/modules/extrato-vincular";
 import { api, postJson } from "@/lib/client-api";
 import { brDate, formatMoney } from "@/lib/resources/types";
@@ -151,9 +152,11 @@ export function TreasuryStatementPanel() {
   const [day, setDay] = useState("");
   const [link, setLink] = useState<LinkFilter>("");
   const [picking, setPicking] = useState<Line | null>(null);
+  const [rules, setRules] = useState<StatementRule[]>([]);
+  const [batch, setBatch] = useState<{ lines: Line[]; skipped: number } | null>(null);
 
-  const load = useCallback(() => api<{ lines: Line[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
-    .then((b) => { setLines(b.lines); setCaps(b.capabilities); })
+  const load = useCallback(() => api<{ lines: Line[]; rules: StatementRule[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
+    .then((b) => { setLines(b.lines); setRules(b.rules); setCaps(b.capabilities); })
     .catch((e: Error) => setError(e.message)), [month]);
   useEffect(() => { void load(); }, [load]);
 
@@ -175,12 +178,16 @@ export function TreasuryStatementPanel() {
       if (!terms.length) return true;
       const value = formatMoney(Math.abs(amount));
       const haystack = plainText([
-        line.description, line.document, line.filename, brDate(line.line_date), value, value.replace(/\./g, ""), linkedText(line), line.reason
+        line.description, line.document, line.filename, brDate(line.line_date), value, value.replace(/\./g, ""), linkedText(line), line.reason,
+        line.rule_pattern ? `regra ${line.rule_pattern}` : ""
       ].join(" "));
       return terms.every((term) => haystack.includes(term));
     });
   }, [lines, q, day, kind, situation, link]);
   const filtered = Boolean(q.trim() || day || kind || situation || link);
+  // Lote: as linhas filtradas que estão a conciliar e não têm lançamento igual (essas vão pela sugestão).
+  const batchable = useMemo(() => visible.filter((l) => l.status === "pending" && !(l.suggestions ?? []).length), [visible]);
+  const batchSkipped = visible.filter((l) => l.status === "pending" && (l.suggestions ?? []).length).length;
   const clearFilters = () => { setQ(""); setDay(""); setKind(""); setSituation(""); setLink(""); };
 
   function removeStatement() {
@@ -209,7 +216,7 @@ export function TreasuryStatementPanel() {
       const format = /\.ofx$/i.test(file.name) ? "OFX" : /\.pdf$/i.test(file.name) ? "PDF" : "CSV";
       if (format === "PDF" && file.size > PDF_LIMIT_BYTES) throw new Error("O PDF passa de 3 MB. Importe este mês em OFX ou CSV.");
       const content = format === "PDF" ? await fileToBase64(file) : await file.text();
-      const result = await postJson<{ id: string; imported: number; repeated: number; outside: number }>("/api/tesouraria/extrato", {
+      const result = await postJson<{ id: string; imported: number; repeated: number; outside: number; ruled: RuledResult | null }>("/api/tesouraria/extrato", {
         reference_month: month, filename: file.name, format, content
       });
       // O arquivo original fica guardado como anexo do extrato importado.
@@ -218,7 +225,7 @@ export function TreasuryStatementPanel() {
         : new File([content], file.name, { type: format === "OFX" ? "application/x-ofx" : "text/csv" });
       const kept = await uploadAttachment(original, "bank_statement", result.id, undefined, "statement").then(() => true).catch(() => false);
       await load();
-      setMessage(`${result.imported} linha(s) importada(s); ${result.repeated} repetida(s) foram ignoradas${result.outside ? `; ${result.outside} fora do mês` : ""}.${kept ? "" : " O arquivo original não pôde ser anexado."}`);
+      setMessage(`${result.imported} linha(s) importada(s); ${result.repeated} repetida(s) foram ignoradas${result.outside ? `; ${result.outside} fora do mês` : ""}.${ruledText(result.ruled)}${kept ? "" : " O arquivo original não pôde ser anexado."}`);
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
@@ -258,6 +265,12 @@ export function TreasuryStatementPanel() {
           {caps.reconcile ? " Em “Vincular…” você escolhe outro lançamento, lança a receita ou despesa ali mesmo ou liga o Pix à contribuição do trabalhador." : ""}
         </p>
       </section>
+      {rules.length || caps.launch ? (
+        <StatementRulesPanel
+          rules={rules} month={month} pending={count("pending")} canEdit={caps.launch}
+          onDone={(text) => { setError(""); setMessage(text); void load(); }} onError={(text) => { setMessage(""); setError(text); }}
+        />
+      ) : null}
       {/* Os números também filtram a tabela: toque em "A conciliar" para ver só as pendentes; de novo, volta a todas. */}
       <div className="grid cards os-filter-cards" role="group" aria-label="Filtrar por situação">
         {([["", "Linhas do mês", lines.length], ["pending", "A conciliar", count("pending")], ["matched", "Conciliadas", count("matched")],
@@ -271,6 +284,11 @@ export function TreasuryStatementPanel() {
         <div className="statement-count no-print">
           <span className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</span>
           {filtered ? <button type="button" className="button" onClick={clearFilters}>Limpar filtro</button> : null}
+          {filtered && caps.launch && batchable.length ? (
+            <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setBatch({ lines: batchable, skipped: batchSkipped }); }}>
+              {batchable.length === 1 ? "Lançar em lote (1)" : `Lançar as ${batchable.length} em lote`}
+            </button>
+          ) : null}
         </div>
         {filtered ? (
           <p className="small print-only">
@@ -316,7 +334,7 @@ export function TreasuryStatementPanel() {
                   <td>{formatMoney(Math.abs(Number(line.amount_cents)))}<br /><span className="small">{Number(line.amount_cents) < 0 ? "saída" : "entrada"}</span></td>
                   <td>
                     {line.status === "matched" ? "Conciliada" : line.status === "ignored" ? `Fora: ${line.reason}` : "A conciliar"}
-                    {line.status === "matched" && line.linked ? <><br /><span className="small muted">com {linkedText(line)}</span></> : null}
+                    {line.status === "matched" && line.linked ? <><br /><span className="small muted">com {linkedText(line)}{line.rule_pattern ? ` · pela regra “${line.rule_pattern}”` : ""}</span></> : null}
                   </td>
                   <td className="no-print">
                     {!caps.reconcile ? (
@@ -341,6 +359,12 @@ export function TreasuryStatementPanel() {
           </table>
         </div>
       </section>
+      {batch ? (
+        <BatchDialog
+          lines={batch.lines} skipped={batch.skipped} search={q} rules={rules} onClose={() => setBatch(null)}
+          onDone={(text) => { setBatch(null); setError(""); setMessage(text); void load(); }}
+        />
+      ) : null}
       {picking ? (
         <LinkLineDialog
           key={picking.id} line={picking} onClose={() => setPicking(null)}

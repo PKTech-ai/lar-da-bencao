@@ -440,14 +440,17 @@ export async function deleteStatement(actor: Actor, month: string) {
 }
 
 /** Entrada do banco concilia com receita; saída, com despesa; a movimentação financeira serve aos dois lados. */
-const naturesFor = (amountCents: number) => (amountCents > 0 ? ["Receita", "Transferência"] : ["Despesa", "Transferência"]);
+export const naturesFor = (amountCents: number) => (amountCents > 0 ? ["Receita", "Transferência"] : ["Despesa", "Transferência"]);
+export const wrongSideMessage = (amountCents: number) => (amountCents > 0
+  ? "Entrada do banco concilia com receita (ou movimentação financeira), não com despesa."
+  : "Saída do banco concilia com despesa (ou movimentação financeira), não com receita.");
 
 /** Linhas do extrato do mês com sugestão de conciliação (mesmo valor e data próxima) e o que cada uma já concilia. */
 export async function statementLines(month: string) {
   monthSchema.parse(month);
   const lines = await query(
     `select l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document, l.status, l.entry_id,
-            l.contribution_id, l.reason, s.filename, s.format,
+            l.contribution_id, l.reason, s.filename, s.format, rr.pattern as rule_pattern,
             case when le.id is not null then jsonb_build_object('kind', 'entry', 'date', to_char(le.entry_date,'YYYY-MM-DD'), 'description', le.description,
                                                                 'account', la.code || ' — ' || la.name)
                  when lc.id is not null then jsonb_build_object('kind', 'contribution', 'worker', lw.full_name, 'month', lc.reference_month)
@@ -466,6 +469,7 @@ export async function statementLines(month: string) {
        left join app.financial_accounts la on la.code = le.account_code
        left join app.treasury_contributions lc on lc.id = l.contribution_id
        left join app.workers lw on lw.id = lc.worker_id
+       left join app.bank_statement_rules rr on rr.id = l.rule_id
       where s.reference_month = $1 order by l.line_date, l.id`,
     [month]
   );
@@ -482,7 +486,45 @@ export async function reconcileCapabilities(actor: Actor) {
   return { reconcile, launch: reconcile && launch, contribution: reconcile && contribution };
 }
 
-type LineRow = { id: string; line_date: string; description: string; amount_cents: string; document: string; status: string; reference_month: string };
+export type LineRow = { id: string; line_date: string; description: string; amount_cents: string; document: string; status: string; reference_month: string };
+/** Colunas de `LineRow` (com `l` = bank_statement_lines e `s` = bank_statements). */
+export const LINE_COLUMNS = "l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document, l.status, s.reference_month";
+export type EntryChoice = { account_code: string; description: string; cost_center: string; payment_method: string; notes?: string };
+
+/**
+ * Cria o lançamento da linha do extrato (data, valor e documento da linha, origem Banco) e concilia a linha com ele.
+ * Passa pelas mesmas regras do cadastro de Lançamentos (conta analítica ativa, caixa do mês aberto) e grava no Dedo-duro.
+ * Serve ao "Lançar … nova", ao lote e às regras automáticas (`ruleId` guarda a regra que conciliou).
+ */
+export async function launchForLine(client: PoolClient, actor: Actor, line: LineRow, entry: EntryChoice, ruleId: string | null = null) {
+  const amount = Number(line.amount_cents);
+  if (!entry.account_code || !entry.description || !entry.cost_center || !entry.payment_method) {
+    throw new AppError("Preencha a conta, a descrição, o centro de custo e a forma de pagamento.");
+  }
+  if (entry.account_code === CONTRIBUTION_ACCOUNT) {
+    throw new AppError("Contribuição mensal de trabalhador entra pela opção Contribuição (ela já conta como receita do mês). Lançar aqui contaria duas vezes.");
+  }
+  const account = await assertPostingAccount(client, entry.account_code);
+  if (!naturesFor(amount).includes(account.nature)) throw new AppError(wrongSideMessage(amount));
+  const entryId = await insertRecord(client, treasuryEntries, actor, {
+    entry_date: line.line_date, account_code: entry.account_code, description: entry.description.slice(0, 250), amount_cents: Math.abs(amount),
+    cost_center: entry.cost_center, payment_method: entry.payment_method, fund_source: "Banco",
+    reference: line.document.slice(0, 120), notes: entry.notes ?? ""
+  });
+  await client.query(
+    "update app.bank_statement_lines set status = 'matched', entry_id = $2, contribution_id = null, rule_id = $3, decided_by = $4, decided_at = now(), reason = '' where id = $1",
+    [line.id, entryId, ruleId, actor.id]
+  );
+  return { entryId, account };
+}
+
+/** Dedo-duro da decisão sobre uma linha do extrato. */
+export function auditLine(client: PoolClient, actor: Actor, line: LineRow, action: string, extra = "") {
+  return appendAudit(actor, {
+    category: "Edição", action, module: MODULE, section: "Extrato e Conciliação", entityType: "tesouraria-extrato-linha", entityId: line.id,
+    details: `${line.line_date} · ${line.description} · ${Number(line.amount_cents) / 100}${extra ? ` · ${extra}` : ""}`
+  }, client);
+}
 
 const candidatesSchema = z.object({ line: z.string().uuid("Linha do extrato inválida."), month: monthSchema.optional() });
 
@@ -576,8 +618,7 @@ export async function reconcileLine(actor: Actor, body: unknown) {
   if (input.action === "contribution") await requireTreasury(actor, "update", "contribuicoes");
   return transaction(async (client) => {
     const found = await client.query<LineRow>(
-      `select l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document, l.status, s.reference_month
-         from app.bank_statement_lines l join app.bank_statements s on s.id = l.statement_id where l.id = $1 for update of l`,
+      `select ${LINE_COLUMNS} from app.bank_statement_lines l join app.bank_statements s on s.id = l.statement_id where l.id = $1 for update of l`,
       [input.line_id]
     );
     const line = found.rows[0];
@@ -588,11 +629,9 @@ export async function reconcileLine(actor: Actor, body: unknown) {
     const amount = Number(line.amount_cents);
     const value = Math.abs(amount);
     const natures = naturesFor(amount);
-    const wrongSide = amount > 0
-      ? "Entrada do banco concilia com receita (ou movimentação financeira), não com despesa."
-      : "Saída do banco concilia com despesa (ou movimentação financeira), não com receita.";
+    const wrongSide = wrongSideMessage(amount);
     const link = (entryId: string | null, contributionId: string | null) => client.query(
-      "update app.bank_statement_lines set status = 'matched', entry_id = $2, contribution_id = $3, decided_by = $4, decided_at = now(), reason = '' where id = $1",
+      "update app.bank_statement_lines set status = 'matched', entry_id = $2, contribution_id = $3, rule_id = null, decided_by = $4, decided_at = now(), reason = '' where id = $1",
       [line.id, entryId, contributionId, actor.id]
     );
     let linked = "";
@@ -612,21 +651,8 @@ export async function reconcileLine(actor: Actor, body: unknown) {
       await link(input.entry_id, null);
       linked = `lançamento de ${entry.rows[0].entry_date} — ${entry.rows[0].description}`;
     } else if (input.action === "create") {
-      const entry = input.entry;
-      if (!entry?.account_code || !entry.description || !entry.cost_center || !entry.payment_method) {
-        throw new AppError("Preencha a conta, a descrição, o centro de custo e a forma de pagamento.");
-      }
-      if (entry.account_code === CONTRIBUTION_ACCOUNT) {
-        throw new AppError("Contribuição mensal de trabalhador entra pela opção Contribuição (ela já conta como receita do mês). Lançar aqui contaria duas vezes.");
-      }
-      const account = await assertPostingAccount(client, entry.account_code);
-      if (!natures.includes(account.nature)) throw new AppError(wrongSide);
-      const entryId = await insertRecord(client, treasuryEntries, actor, {
-        entry_date: line.line_date, account_code: entry.account_code, description: entry.description, amount_cents: value,
-        cost_center: entry.cost_center, payment_method: entry.payment_method, fund_source: "Banco",
-        reference: line.document.slice(0, 120), notes: entry.notes
-      });
-      await link(entryId, null);
+      const entry = input.entry ?? { account_code: "", description: "", cost_center: "", payment_method: "" };
+      const { account } = await launchForLine(client, actor, line, entry);
       linked = `novo lançamento ${entry.account_code} ${account.name} — ${entry.description}`;
     } else if (input.action === "contribution") {
       if (amount <= 0) throw new AppError("Só uma entrada do banco pode ser contribuição.");
@@ -668,21 +694,20 @@ export async function reconcileLine(actor: Actor, body: unknown) {
     } else if (input.action === "ignore") {
       if (input.reason.length < 3) throw new AppError("Informe o motivo para deixar a linha fora da conciliação.");
       await client.query(
-        "update app.bank_statement_lines set status = 'ignored', entry_id = null, contribution_id = null, decided_by = $3, decided_at = now(), reason = $2 where id = $1",
+        "update app.bank_statement_lines set status = 'ignored', entry_id = null, contribution_id = null, rule_id = null, decided_by = $3, decided_at = now(), reason = $2 where id = $1",
         [line.id, input.reason, actor.id]
       );
     } else {
       await client.query(
-        "update app.bank_statement_lines set status = 'pending', entry_id = null, contribution_id = null, decided_by = $2, decided_at = now(), reason = '' where id = $1",
+        "update app.bank_statement_lines set status = 'pending', entry_id = null, contribution_id = null, rule_id = null, decided_by = $2, decided_at = now(), reason = '' where id = $1",
         [line.id, actor.id]
       );
     }
-    await appendAudit(actor, {
-      category: "Edição",
-      action: input.action === "ignore" ? "Linha do extrato fora da conciliação" : input.action === "undo" ? "Conciliação desfeita" : "Conciliação de extrato bancário",
-      module: MODULE, section: "Extrato e Conciliação", entityType: "tesouraria-extrato-linha", entityId: line.id,
-      details: `${line.line_date} · ${line.description} · ${amount / 100}${linked ? ` · com ${linked}` : ""}${input.reason ? ` · ${input.reason}` : ""}`
-    }, client);
+    await auditLine(
+      client, actor, line,
+      input.action === "ignore" ? "Linha do extrato fora da conciliação" : input.action === "undo" ? "Conciliação desfeita" : "Conciliação de extrato bancário",
+      [linked ? `com ${linked}` : "", input.reason].filter(Boolean).join(" · ")
+    );
     return { status: input.action === "ignore" ? "ignored" : input.action === "undo" ? "pending" : "matched", linked };
   });
 }
