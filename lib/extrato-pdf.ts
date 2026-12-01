@@ -13,6 +13,8 @@ const DATE = /^(\d{2})\/(\d{2})\/(\d{4})$/;
 const VALUE = /^(-?)(\d{1,3}(?:\.\d{3})*,\d{2})(?:\s*(\(\+\)|\(-\)|C|D))?$/i;
 const SIGN = /^(\(\+\)|\(-\)|C|D)$/i;
 const BALANCE = /^(saldo( anterior| do dia| final)?|s\s*a\s*l\s*d\s*o)$/i;
+/** Quadros depois dos lançamentos: saldos de aplicação e lançamentos futuros (agendados, ainda não feitos). */
+const END_OF_STATEMENT = /^(informa[cç][oõ]es adicionais|lan[cç]amentos futuros)$/i;
 const SAME_ROW = 2;
 const COLUMN_SLACK = 5;
 /** Distância máxima entre a linha com data e valor e os complementos do histórico (acima ou abaixo dela). */
@@ -20,6 +22,18 @@ const NEAR = 14;
 const MAX_PAGES = 100;
 
 const clean = (item: PdfItem) => item.text.trim();
+
+/** Dia que existe no calendário (o banco imprime "00/00/0000" quando o quadro de lançamentos futuros está vazio). */
+export function isRealDate(year: number, month: number, day: number) {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return year >= 1900 && date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** Só as linhas dos lançamentos: o que vem depois de "Informações Adicionais" ou "Lançamentos Futuros" fica de fora. */
+function statementRows(rows: Row[]) {
+  const end = rows.findIndex((row) => row.items.some((item) => END_OF_STATEMENT.test(clean(item))));
+  return end < 0 ? rows : rows.slice(0, end);
+}
 
 function toRows(items: PdfItem[]) {
   const rows: Row[] = [];
@@ -44,7 +58,7 @@ function findColumns(rows: Row[]): Columns {
 
 function toAnchor(row: Row, columns: Columns): Anchor | null {
   const date = clean(row.items[0]).match(DATE);
-  if (!date || row.items.length < 2) return null;
+  if (!date || row.items.length < 2 || !isRealDate(Number(date[3]), Number(date[2]), Number(date[1]))) return null;
   const items = [...row.items];
   let marker = "";
   if (SIGN.test(clean(items[items.length - 1]))) marker = clean(items.pop() as PdfItem);
@@ -85,7 +99,7 @@ function attachDetails(rows: Row[], anchors: Anchor[], columns: Columns) {
 
 /** Lê o extrato de conta corrente em PDF: cada lançamento tem dia, valor com sinal e histórico em até três linhas. */
 export function parsePdfStatement(items: PdfItem[]): StatementLine[] {
-  const rows = toRows(items);
+  const rows = statementRows(toRows(items));
   const columns = findColumns(rows);
   const anchors = rows.map((row) => toAnchor(row, columns)).filter((anchor): anchor is Anchor => anchor !== null);
   if (!anchors.length) throw new AppError(UNKNOWN_LAYOUT);

@@ -6,7 +6,7 @@ import { discard } from "@/lib/attachment-maintenance";
 import { appendAudit } from "@/lib/audit";
 import { dbPool, query, transaction } from "@/lib/db";
 import { AppError } from "@/lib/errors";
-import { parsePdfStatement, readPdfItems } from "@/lib/extrato-pdf";
+import { isRealDate, parsePdfStatement, readPdfItems } from "@/lib/extrato-pdf";
 import { todayInSaoPaulo } from "@/lib/workers";
 import { requireFlag } from "@/lib/feature-flags";
 import { assertModule, hasModule, type PermissionAction } from "@/lib/permissions";
@@ -285,13 +285,19 @@ const money = (value: string) => {
   return negative ? -cents : cents;
 };
 
+/** AAAA-MM-DD que existe no calendário. */
+const realIsoDate = (iso: string) => {
+  const [year, month, day] = iso.split("-").map(Number);
+  return /^\d{4}-\d{2}-\d{2}$/.test(iso) && isRealDate(year, month, day);
+};
+
 const isoFrom = (value: string) => {
   const digits = value.trim();
-  if (/^\d{8}/.test(digits)) return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
-  const br = digits.match(/^(\d{2})[/-](\d{2})[/-](\d{4})$/);
-  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
-  if (/^\d{4}-\d{2}-\d{2}/.test(digits)) return digits.slice(0, 10);
-  throw new AppError("Data inválida no extrato.");
+  const iso = /^\d{8}/.test(digits) ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`
+    : digits.match(/^(\d{2})[/-](\d{2})[/-](\d{4})$/)?.slice(1).reverse().join("-")
+      ?? (/^\d{4}-\d{2}-\d{2}/.test(digits) ? digits.slice(0, 10) : null);
+  if (!iso || !realIsoDate(iso)) throw new AppError(`Data inválida no extrato: “${digits.slice(0, 20)}”.`);
+  return iso;
 };
 
 /** Lê um extrato OFX (tags STMTTRN) ou CSV com data, descrição e valor. O PDF fica em lib/extrato-pdf. */
@@ -345,6 +351,8 @@ export async function importStatement(actor: Actor, body: unknown) {
   const input = importSchema.parse(body);
   const lines = input.format === "PDF" ? parsePdfStatement(await readPdfItems(input.content)) : parseStatement(input.content, input.format);
   if (!lines.length) throw new AppError("Nenhum lançamento foi encontrado no arquivo.");
+  const badDate = lines.find((line) => !realIsoDate(line.line_date));
+  if (badDate) throw new AppError(`O arquivo tem uma linha com data inválida (“${badDate.line_date}”, ${badDate.description.slice(0, 60) || "sem histórico"}). Nada foi importado.`);
   const outside = lines.filter((line) => !line.line_date.startsWith(input.reference_month));
   if (outside.length === lines.length) throw new AppError("As datas do arquivo não pertencem ao mês selecionado.");
   return transaction(async (client) => {

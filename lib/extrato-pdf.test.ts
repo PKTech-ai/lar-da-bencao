@@ -75,6 +75,37 @@ describe("leitura do extrato em PDF", () => {
     expect(() => parsePdfStatement([...HEADER, ...anchor(600, "01/10/2026", "10,00", [at(600, 265, "Sem sinal")])])).toThrow(/Não reconheci/);
   });
 
+  it("para nos quadros do fim: informações adicionais e lançamentos futuros (vazio, com 00/00/0000, ou agendado)", () => {
+    const tail = (futures: PdfItem[]) => parsePdfStatement([
+      ...HEADER, ...OPENING,
+      ...movement(691, "10,00 (+)", "Pix - Recebido", "111", "detalhe"),
+      ...anchor(660, "01/10/2026", "110,00 (+)", [at(660, 265, "S A L D O")]),
+      at(638, 30, "Informações Adicionais"),
+      at(624, 30, "Invest. Resgate Autom."), at(624, 510, "5.000,00 (+)"),
+      at(609, 30, "Saldo"), at(609, 510, "5.110,00 (+)"),
+      at(594, 30, "Data de Debito de Juros"), at(594, 520, "30/10/2026"),
+      at(560, 30, "Lançamentos Futuros"),
+      at(546, 30, "Dia"), at(546, 100, "Histórico"), at(546, 545, "Valor"),
+      ...futures,
+      at(500, 30, "Aplicações Financeiras"), at(486, 30, "Fundo Ficticio"), at(486, 530, "4.000,00")
+    ]);
+    const vazio = tail([at(529, 30, "00/00/0000"), at(529, 535, "0,00 (+)")]);
+    const agendado = tail([at(529, 30, "05/11/2026"), at(529, 100, "Pagamento agendado"), at(529, 535, "300,00 (-)")]);
+    for (const lines of [vazio, agendado]) {
+      expect(lines).toEqual([{ line_date: "2026-10-01", description: "Pix - Recebido detalhe", amount_cents: 1000, document: "111" }]);
+    }
+  });
+
+  it("não toma data impossível como lançamento", () => {
+    const lines = parsePdfStatement([
+      ...HEADER,
+      ...anchor(600, "02/10/2026", "5,00 (+)", [at(600, 265, "Deposito")]),
+      ...anchor(570, "00/00/0000", "0,00 (+)"),
+      ...anchor(540, "31/02/2026", "0,00 (+)", [at(540, 265, "Nada")])
+    ]);
+    expect(lines.map((line) => line.line_date)).toEqual(["2026-10-02"]);
+  });
+
   it("lê lançamentos de páginas diferentes sem misturar os históricos", () => {
     const lines = parsePdfStatement([
       ...HEADER,

@@ -32,6 +32,10 @@ describe("leitura do extrato bancário", () => {
   it("recusa data e valor inválidos", () => {
     expect(() => parseStatement("Data;Histórico;Valor\nontem;x;10,00", "CSV")).toThrow(/Data inválida/);
     expect(() => parseStatement("Data;Histórico;Valor\n03/09/2026;x;abc", "CSV")).toThrow(/Valor inválido/);
+    // Data que não existe no calendário vira mensagem clara (antes chegava ao banco e dava erro interno).
+    expect(() => parseStatement("Data;Histórico;Valor\n00/00/0000;x;10,00", "CSV")).toThrow(/Data inválida no extrato: “00\/00\/0000”/);
+    expect(() => parseStatement("Data;Histórico;Valor\n31/02/2026;x;10,00", "CSV")).toThrow(/Data inválida/);
+    expect(() => parseStatement("<STMTTRN><DTPOSTED>00000000<TRNAMT>1.00<MEMO>x</STMTTRN>", "OFX")).toThrow(/Data inválida/);
   });
 
   it("a impressão digital da linha repete para o mesmo lançamento e muda com o valor", () => {
