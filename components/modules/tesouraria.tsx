@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { LinkLineDialog, linkedText, type StatementLine } from "@/components/modules/extrato-vincular";
 import { api, postJson } from "@/lib/client-api";
 import { brDate, formatMoney } from "@/lib/resources/types";
 import { uploadAttachment } from "@/lib/upload-client";
@@ -13,14 +14,12 @@ type Summary = {
   contributions: { total: number; count: number };
   capabilities: { close: boolean };
 };
-type Line = {
-  id: string; line_date: string; description: string; amount_cents: string; document: string; status: string;
-  entry_id: string | null; reason: string; filename: string; format: string;
-  suggestions: { id: string; entry_date: string; description: string; amount_cents: string; nature: string }[] | null;
-};
+type Line = StatementLine;
+type StatementCaps = { delete: boolean; reconcile: boolean; launch: boolean; contribution: boolean };
 type Account = { code: string; name: string; nature: string; account_group: string; is_parent: boolean; active: boolean };
 
 const thisMonth = () => new Date().toISOString().slice(0, 7);
+const plainText = (text: string) => text.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 const monthLabel = (month: string) => month.split("-").reverse().join("/");
 /** Em base64 o PDF cresce um terço: 3 MB viram os 4 MB que o servidor aceita. */
 const PDF_LIMIT_BYTES = 3_000_000;
@@ -129,19 +128,47 @@ export function TreasuryMonthPanel() {
   );
 }
 
-/** Extrato bancário importado e conciliação com os lançamentos. */
+/** Situações do filtro (os números do topo também filtram). */
+const SITUATIONS = [
+  ["", "Todas"], ["pending", "A conciliar"], ["nosuggestion", "A conciliar sem sugestão"], ["matched", "Conciliadas"], ["ignored", "Fora da conciliação"]
+] as const;
+type Situation = (typeof SITUATIONS)[number][0];
+
+/** Extrato bancário importado e conciliação com os lançamentos (e as contribuições), direto por aqui. */
 export function TreasuryStatementPanel() {
   const [month, setMonth] = useState(thisMonth());
   const [lines, setLines] = useState<Line[]>([]);
-  const [canDelete, setCanDelete] = useState(false);
+  const [caps, setCaps] = useState<StatementCaps>({ delete: false, reconcile: false, launch: false, contribution: false });
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [q, setQ] = useState("");
+  const [situation, setSituation] = useState<Situation>("");
+  const [kind, setKind] = useState<"" | "in" | "out">("");
+  const [picking, setPicking] = useState<Line | null>(null);
 
-  const load = useCallback(() => api<{ lines: Line[]; capabilities: { delete: boolean } }>(`/api/tesouraria/extrato?month=${month}`)
-    .then((b) => { setLines(b.lines); setCanDelete(b.capabilities.delete); })
+  const load = useCallback(() => api<{ lines: Line[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
+    .then((b) => { setLines(b.lines); setCaps(b.capabilities); })
     .catch((e: Error) => setError(e.message)), [month]);
   useEffect(() => { void load(); }, [load]);
+
+  // Filtro: busca no histórico, documento, data, valor e no que a linha concilia; situação; entrada ou saída.
+  const visible = useMemo(() => {
+    const terms = plainText(q).split(/\s+/).filter(Boolean);
+    return lines.filter((line) => {
+      const amount = Number(line.amount_cents);
+      if (kind === "in" && amount < 0) return false;
+      if (kind === "out" && amount >= 0) return false;
+      if (situation === "nosuggestion" ? line.status !== "pending" || (line.suggestions ?? []).length > 0 : situation && line.status !== situation) return false;
+      if (!terms.length) return true;
+      const value = formatMoney(Math.abs(amount));
+      const haystack = plainText([
+        line.description, line.document, line.filename, brDate(line.line_date), value, value.replace(/\./g, ""), linkedText(line), line.reason
+      ].join(" "));
+      return terms.every((term) => haystack.includes(term));
+    });
+  }, [lines, q, situation, kind]);
+  const filtered = Boolean(q.trim() || situation || kind);
 
   function removeStatement() {
     const files = [...new Set(lines.map((l) => l.filename))].join(", ");
@@ -189,14 +216,20 @@ export function TreasuryStatementPanel() {
   function decide(line: Line, action: "match" | "ignore" | "undo", entryId?: string) {
     const reason = action === "ignore" ? window.prompt("Motivo para deixar esta linha fora da conciliação:") ?? "" : "";
     if (action === "ignore" && reason.trim().length < 3) return;
+    if (action === "undo" && line.status === "matched" && !window.confirm(
+      `Desfazer a conciliação desta linha (${brDate(line.line_date)} · ${formatMoney(Math.abs(Number(line.amount_cents)))})?\n\n`
+      + `Ela volta para “A conciliar”. ${line.linked?.kind === "contribution"
+        ? "A contribuição continua registrada como recebida em Contribuições."
+        : "O lançamento continua em Lançamentos; se ele não deveria existir, arquive-o lá."}`
+    )) return;
     setBusy(true); setError(""); setMessage("");
     void postJson("/api/tesouraria/conciliacao", { line_id: line.id, action, entry_id: entryId, reason })
-      .then(async () => { await load(); setMessage("Conciliação atualizada."); })
+      .then(async () => { await load(); setMessage(action === "undo" ? "Conciliação desfeita: a linha voltou para “A conciliar”." : "Conciliação atualizada."); })
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   }
 
-  const pending = lines.filter((l) => l.status === "pending").length;
+  const count = (status: string) => lines.filter((l) => l.status === status).length;
 
   return (
     <div className="grid">
@@ -207,36 +240,71 @@ export function TreasuryStatementPanel() {
           <label>Mês<input type="month" value={month} onChange={(e) => setMonth(e.target.value)} /></label>
           <label>Importar extrato (OFX, CSV ou PDF)<input type="file" accept=".ofx,.csv,.pdf,text/csv,application/pdf" onChange={(e) => void importFile(e)} disabled={busy} /></label>
           <button type="button" className="button" onClick={() => window.print()}>⎙ Imprimir</button>
-          {canDelete && lines.length ? <button type="button" className="button danger" onClick={removeStatement} disabled={busy}>🗑 Excluir extrato</button> : null}
+          {caps.delete && lines.length ? <button type="button" className="button danger" onClick={removeStatement} disabled={busy}>🗑 Excluir extrato</button> : null}
         </div>
-        <p className="small muted">Linhas repetidas (mesmo dia, valor e histórico) não entram duas vezes. A conciliação sugere lançamentos do banco com o mesmo valor, até cinco dias de diferença.</p>
+        <p className="small muted">
+          Linhas repetidas (mesmo dia, valor e histórico) não entram duas vezes. A conciliação sugere lançamentos do banco com o mesmo valor, até cinco dias de diferença.
+          {caps.reconcile ? " Em “Vincular…” você escolhe outro lançamento, lança a receita ou despesa ali mesmo ou liga o Pix à contribuição do trabalhador." : ""}
+        </p>
       </section>
-      <div className="grid cards">
-        <article className="card kpi"><span className="small">Linhas do mês</span><b>{lines.length}</b></article>
-        <article className="card kpi"><span className="small">A conciliar</span><b>{pending}</b></article>
-        <article className="card kpi"><span className="small">Conciliadas</span><b>{lines.filter((l) => l.status === "matched").length}</b></article>
-        <article className="card kpi"><span className="small">Fora da conciliação</span><b>{lines.filter((l) => l.status === "ignored").length}</b></article>
+      {/* Os números também filtram a tabela: toque em "A conciliar" para ver só as pendentes; de novo, volta a todas. */}
+      <div className="grid cards os-filter-cards" role="group" aria-label="Filtrar por situação">
+        {([["", "Linhas do mês", lines.length], ["pending", "A conciliar", count("pending")], ["matched", "Conciliadas", count("matched")],
+          ["ignored", "Fora da conciliação", count("ignored")]] as const).map(([key, label, total]) => (
+          <button key={label} type="button" className="card kpi" aria-pressed={situation === key} onClick={() => setSituation(situation === key ? "" : key)}>
+            <span className="small">{label}</span><b>{total}</b>
+          </button>
+        ))}
       </div>
       <section className="card">
+        <div className="filters statement-filters no-print">
+          <label>Buscar<input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Nome, histórico, documento ou valor" /></label>
+          <label>Situação
+            <select value={situation} onChange={(e) => setSituation(e.target.value as Situation)}>
+              {SITUATIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <label>Tipo
+            <select value={kind} onChange={(e) => setKind(e.target.value as "" | "in" | "out")}>
+              <option value="">Entradas e saídas</option>
+              <option value="in">Só entradas</option>
+              <option value="out">Só saídas</option>
+            </select>
+          </label>
+          <p className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</p>
+          {filtered ? <button type="button" className="button" onClick={() => { setQ(""); setSituation(""); setKind(""); }}>Limpar filtro</button> : null}
+        </div>
+        {filtered ? (
+          <p className="small print-only">
+            Filtro: {[q.trim() ? `busca “${q.trim()}”` : "", situation ? SITUATIONS.find(([value]) => value === situation)?.[1] : "",
+              kind === "in" ? "só entradas" : kind === "out" ? "só saídas" : ""].filter(Boolean).join(" · ")} — {visible.length} de {lines.length} linha(s)
+          </p>
+        ) : null}
         <div className="table-wrap">
           <table>
             <thead><tr><th>Data</th><th>Histórico</th><th>Valor</th><th>Situação</th><th className="no-print">Conciliação</th></tr></thead>
             <tbody>
-              {lines.map((line) => (
+              {visible.map((line) => (
                 <tr key={line.id}>
                   <td>{brDate(line.line_date)}</td>
                   <td>{line.description}<br /><span className="small muted">{line.filename}{line.document ? ` · ${line.document}` : ""}</span></td>
                   <td>{formatMoney(Math.abs(Number(line.amount_cents)))}<br /><span className="small">{Number(line.amount_cents) < 0 ? "saída" : "entrada"}</span></td>
-                  <td>{line.status === "matched" ? "Conciliada" : line.status === "ignored" ? `Fora: ${line.reason}` : "A conciliar"}</td>
+                  <td>
+                    {line.status === "matched" ? "Conciliada" : line.status === "ignored" ? `Fora: ${line.reason}` : "A conciliar"}
+                    {line.status === "matched" && line.linked ? <><br /><span className="small muted">com {linkedText(line)}</span></> : null}
+                  </td>
                   <td className="no-print">
-                    {line.status === "pending" ? (
+                    {!caps.reconcile ? (
+                      line.status === "pending" && !(line.suggestions ?? []).length ? <span className="small muted">Sem lançamento equivalente</span> : null
+                    ) : line.status === "pending" ? (
                       <div className="row-actions">
-                        {(line.suggestions ?? []).map((s) => (
+                        {(line.suggestions ?? []).slice(0, 2).map((s) => (
                           <button key={s.id} type="button" className="button" disabled={busy} onClick={() => decide(line, "match", s.id)}>
                             Conciliar com {brDate(s.entry_date)} — {s.description.slice(0, 30)}
                           </button>
                         ))}
                         {!(line.suggestions ?? []).length ? <span className="small muted">Sem lançamento equivalente</span> : null}
+                        <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setPicking(line); }}>Vincular…</button>
                         <button type="button" className="button" disabled={busy} onClick={() => decide(line, "ignore")}>Deixar fora</button>
                       </div>
                     ) : <button type="button" className="button" disabled={busy} onClick={() => decide(line, "undo")}>Desfazer</button>}
@@ -244,10 +312,17 @@ export function TreasuryStatementPanel() {
                 </tr>
               ))}
               {!lines.length ? <tr><td colSpan={5}>Nenhuma linha importada para o mês.</td></tr> : null}
+              {lines.length && !visible.length ? <tr><td colSpan={5}>Nenhuma linha com este filtro.</td></tr> : null}
             </tbody>
           </table>
         </div>
       </section>
+      {picking ? (
+        <LinkLineDialog
+          key={picking.id} line={picking} onClose={() => setPicking(null)}
+          onDone={(text) => { setPicking(null); setError(""); setMessage(text); void load(); }}
+        />
+      ) : null}
     </div>
   );
 }

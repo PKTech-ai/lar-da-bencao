@@ -804,6 +804,94 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect((await closed.json()).code).toBe("MONTH_CLOSED");
   });
 
+  it("extrato bancário: concilia direto pelo extrato — lança a despesa, liga o Pix à contribuição e recusa o lado errado", async () => {
+    const statement = await import("@/app/api/tesouraria/extrato/route");
+    const reconcile = await import("@/app/api/tesouraria/conciliacao/route");
+    const contributions = await import("@/app/api/tesouraria/contribuicoes/route");
+    const resource = await import("@/app/api/r/[resource]/route");
+    current.actor = await createActor("tesoureiro");
+    // Anos 2010 (os outros testes do caixa usam 19xx e fecham o mês).
+    const year = 2010 + Math.floor(Math.random() * 10);
+    const mm = String(1 + Math.floor(Math.random() * 12)).padStart(2, "0");
+    const month = `${year}-${mm}`;
+    const tag = randomUUID().slice(0, 6);
+    const worker = await owner(async (client) => (await client.query<{ id: string }>(
+      "insert into app.workers (full_name, status, contribution_cents) values ($1,'active',5000) returning id", [`Katia ${tag} dos Santos`]
+    )).rows[0].id);
+    const csv = ["Data;Histórico;Valor;Documento",
+      `03/${mm}/${year};Pix - Recebido 03/${mm} 09:02 69865000253 KATIA DOS SANT;50,00;D1`,
+      `03/${mm}/${year};Tarifa Pix Enviado Tar. agrupadas;-10,00;D2`,
+      `04/${mm}/${year};Pix - Recebido 04/${mm} 10:00 OUTRA PESSOA;80,00;D3`].join("\n");
+    expect((await statement.POST(json("POST", { reference_month: month, filename: "extrato.csv", format: "CSV", content: csv }))).status).toBe(201);
+    const url = `https://app.test/x?month=${month}`;
+    const listed = await (await statement.GET(json("GET", undefined, url))).json();
+    expect(listed.capabilities).toMatchObject({ reconcile: true, launch: true, contribution: true });
+    const byDoc = (doc: string) => listed.lines.find((l: { document: string }) => l.document === doc);
+    const [pix, fee, other] = [byDoc("D1"), byDoc("D2"), byDoc("D3")];
+
+    // A saída abre com as contas de despesa; a entrada, com as de receita sem a contribuição mensal e com a grade de contribuições.
+    const feeOptions = await (await reconcile.GET(json("GET", undefined, `https://app.test/x?line=${fee.id}`))).json();
+    expect(feeOptions.accounts.length).toBeGreaterThan(0);
+    expect(feeOptions.accounts.every((a: { nature: string }) => a.nature !== "Receita")).toBe(true);
+    expect(feeOptions.capabilities.contribution).toBe(false);
+    const pixOptions = await (await reconcile.GET(json("GET", undefined, `https://app.test/x?line=${pix.id}&month=${month}`))).json();
+    expect(pixOptions.accounts.map((a: { code: string }) => a.code)).not.toContain("1.01.01");
+    expect(pixOptions.contributions.workers.find((w: { worker_id: string }) => w.worker_id === worker)).toMatchObject({ paid_cents: "0", expected_cents: "5000", linked: false });
+
+    // Entrada não vira despesa, e a contribuição mensal não entra como lançamento (contaria duas vezes).
+    const asExpense = { account_code: "2.13.01", description: "Pix", cost_center: "Outros", payment_method: "PIX" };
+    expect((await reconcile.POST(json("POST", { line_id: other.id, action: "create", entry: asExpense }))).status).toBe(400);
+    expect((await reconcile.POST(json("POST", { line_id: other.id, action: "create", entry: { ...asExpense, account_code: "1.01.01" } }))).status).toBe(400);
+
+    // Lança a tarifa direto do extrato: nasce com a data, o valor, o documento e origem Banco, já conciliada.
+    const created = await reconcile.POST(json("POST", { line_id: fee.id, action: "create",
+      entry: { account_code: "2.12.02", description: "Tarifa Pix Enviado", cost_center: "Institucional / Administração", payment_method: "Débito em Conta" } }));
+    expect(created.status).toBe(200);
+    const entry = await query(
+      `select to_char(e.entry_date,'YYYY-MM-DD') as entry_date, e.amount_cents::text, e.fund_source, e.reference
+         from app.treasury_entries e join app.bank_statement_lines l on l.entry_id = e.id where l.id = $1`, [fee.id]
+    );
+    expect(entry.rows[0]).toEqual({ entry_date: `${month}-03`, amount_cents: "1000", fund_source: "Banco", reference: "D2" });
+    // Linha já decidida não é decidida de novo sem desfazer.
+    expect((await reconcile.POST(json("POST", { line_id: fee.id, action: "ignore", reason: "Teste" }))).status).toBe(409);
+
+    // O Pix vira a contribuição recebida do trabalhador (sem lançamento), com a data e o documento da linha.
+    expect((await reconcile.POST(json("POST", { line_id: pix.id, action: "contribution", worker_id: worker, reference_month: month }))).status).toBe(200);
+    const grid = await (await contributions.GET(json("GET", undefined, url))).json();
+    expect(grid.rows.find((r: { worker_id: string }) => r.worker_id === worker)).toMatchObject({ paid_cents: "5000", paid_date: `${month}-03`, payment_method: "PIX", reference: "D1" });
+    const after = await (await statement.GET(json("GET", undefined, url))).json();
+    expect(after.lines.find((l: { id: string }) => l.id === pix.id)).toMatchObject({ status: "matched", linked: { kind: "contribution", month } });
+    expect(after.lines.find((l: { id: string }) => l.id === fee.id).linked).toMatchObject({ kind: "entry", account: "2.12.02 — Tarifas de Maquininha / PIX" });
+    // A linha de R$ 80 não pega a mesma contribuição (valor diferente)...
+    expect((await reconcile.POST(json("POST", { line_id: other.id, action: "contribution", worker_id: worker, reference_month: month }))).status).toBe(400);
+    // ...e o valor recebido não muda em Contribuições enquanto a linha estiver conciliada.
+    const change = await contributions.POST(json("POST", { reference_month: month, worker_id: worker, expected_cents: 5000, paid_cents: 0 }));
+    expect(change.status).toBe(409);
+    expect((await change.json()).code).toBe("RECONCILED");
+
+    // Desfazer só solta a linha: a contribuição continua recebida e o lançamento continua existindo.
+    expect((await reconcile.POST(json("POST", { line_id: pix.id, action: "undo" }))).status).toBe(200);
+    expect((await reconcile.POST(json("POST", { line_id: fee.id, action: "undo" }))).status).toBe(200);
+    const paid = await query("select paid_cents::text from app.treasury_contributions where worker_id = $1 and reference_month = $2", [worker, month]);
+    expect(paid.rows[0].paid_cents).toBe("5000");
+    // Já recebida com o mesmo valor, a contribuição só é vinculada de novo.
+    expect((await reconcile.POST(json("POST", { line_id: pix.id, action: "contribution", worker_id: worker, reference_month: month }))).status).toBe(200);
+    // O lançamento criado aparece para vincular de novo à tarifa.
+    const again = await (await reconcile.GET(json("GET", undefined, `https://app.test/x?line=${fee.id}`))).json();
+    expect(again.entries).toHaveLength(1);
+    expect((await reconcile.POST(json("POST", { line_id: fee.id, action: "match", entry_id: again.entries[0].id }))).status).toBe(200);
+
+    // Uma despesa de R$ 80 não aparece nem concilia com a entrada de R$ 80.
+    const expense = await resource.POST(json("POST", { entry_date: `${month}-04`, account_code: "2.13.01", description: "Compra", amount_cents: 8000,
+      cost_center: "Outros", payment_method: "PIX", fund_source: "Banco", reference: "", notes: "" }), { params: Promise.resolve({ resource: "tesouraria-lancamentos" }) });
+    const expenseId = (await expense.json()).id;
+    const otherOptions = await (await reconcile.GET(json("GET", undefined, `https://app.test/x?line=${other.id}`))).json();
+    expect(otherOptions.entries.map((e: { id: string }) => e.id)).not.toContain(expenseId);
+    expect((await reconcile.POST(json("POST", { line_id: other.id, action: "match", entry_id: expenseId }))).status).toBe(400);
+    const audit = await query("select 1 from app.audit_events where action = 'Conciliação de extrato bancário' and details like $1", [`%contribuição de Katia ${tag}%`]);
+    expect(audit.rowCount).toBe(2);
+  });
+
   it("whatsapp: só entra na fila com consentimento e o envio é registrado", async () => {
     const queue = await import("@/app/api/whatsapp/route");
     const item = await import("@/app/api/whatsapp/[id]/route");

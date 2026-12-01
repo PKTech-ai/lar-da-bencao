@@ -150,25 +150,31 @@ function diff(def: ResourceDef, before: Record<string, unknown> | null, after: R
 }
 
 export async function createRecord(def: ResourceDef, actor: Actor, body: unknown) {
+  return transaction((client) => insertRecord(client, def, actor, body));
+}
+
+/**
+ * Inclusão dentro de uma transação já aberta (mesma validação, regras e Dedo-duro do cadastro), para quem grava
+ * o registro junto com outra coisa — por exemplo o lançamento criado ao conciliar uma linha do extrato.
+ */
+export async function insertRecord(client: PoolClient, def: ResourceDef, actor: Actor, body: unknown) {
   const input = inputSchema(def).parse(body) as Record<string, unknown>;
-  return transaction(async (client) => {
-    await validateReferences(client, def, input, null);
-    await runRules(def, { client, actor, def, input, before: null, mode: "create" });
-    const fields = writableFields(def);
-    const fixed = Object.entries(def.fixed ?? {});
-    const cols = [...fields.map((f) => f.name), ...fixed.map(([column]) => column)];
-    const inserted = await client.query<{ id: string }>(
-      `insert into app.${def.table} (${cols.join(", ")}, created_by, updated_by)
-       values (${cols.map((_, i) => `$${i + 1}`).join(", ")}, $${cols.length + 1}, $${cols.length + 1}) returning id`,
-      [...fields.map((f) => toDbValue(f, input[f.name])), ...fixed.map(([, value]) => value), actor.id]
-    );
-    const id = inserted.rows[0].id;
-    await appendAudit(actor, {
-      category: "Inclusão", action: `Cadastro: ${def.singular}`, module: def.module, section: def.section,
-      entityType: def.key, entityId: id, details: summary(def, input), after: input
-    }, client);
-    return id;
-  });
+  await validateReferences(client, def, input, null);
+  await runRules(def, { client, actor, def, input, before: null, mode: "create" });
+  const fields = writableFields(def);
+  const fixed = Object.entries(def.fixed ?? {});
+  const cols = [...fields.map((f) => f.name), ...fixed.map(([column]) => column)];
+  const inserted = await client.query<{ id: string }>(
+    `insert into app.${def.table} (${cols.join(", ")}, created_by, updated_by)
+     values (${cols.map((_, i) => `$${i + 1}`).join(", ")}, $${cols.length + 1}, $${cols.length + 1}) returning id`,
+    [...fields.map((f) => toDbValue(f, input[f.name])), ...fixed.map(([, value]) => value), actor.id]
+  );
+  const id = inserted.rows[0].id;
+  await appendAudit(actor, {
+    category: "Inclusão", action: `Cadastro: ${def.singular}`, module: def.module, section: def.section,
+    entityType: def.key, entityId: id, details: summary(def, input), after: input
+  }, client);
+  return id;
 }
 
 export async function updateRecord(def: ResourceDef, actor: Actor, id: string, body: unknown) {

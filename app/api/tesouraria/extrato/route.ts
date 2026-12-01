@@ -2,7 +2,7 @@ import { requireActor } from "@/lib/auth";
 import { assertSameOrigin } from "@/lib/csrf";
 import { errorResponse } from "@/lib/errors";
 import { hasModule } from "@/lib/permissions";
-import { deleteStatement, importStatement, monthSchema, requireTreasury, statementLines } from "@/lib/treasury";
+import { deleteStatement, importStatement, monthSchema, reconcileCapabilities, requireTreasury, statementLines } from "@/lib/treasury";
 
 const monthOf = (request: Request) => monthSchema.parse(new URL(request.url).searchParams.get("month") ?? new Date().toISOString().slice(0, 7));
 
@@ -10,8 +10,10 @@ export async function GET(request: Request) {
   try {
     const actor = await requireActor();
     await requireTreasury(actor, "read", "extrato");
-    const [lines, canDelete] = await Promise.all([statementLines(monthOf(request)), hasModule(actor, "tesouraria", "extrato", "delete")]);
-    return Response.json({ lines, capabilities: { delete: canDelete } }, { headers: { "Cache-Control": "private, no-store" } });
+    const [lines, canDelete, reconcile] = await Promise.all([
+      statementLines(monthOf(request)), hasModule(actor, "tesouraria", "extrato", "delete"), reconcileCapabilities(actor)
+    ]);
+    return Response.json({ lines, capabilities: { delete: canDelete, ...reconcile } }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return errorResponse(error);
   }
