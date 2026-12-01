@@ -128,11 +128,14 @@ export function TreasuryMonthPanel() {
   );
 }
 
-/** Situações do filtro (os números do topo também filtram). */
-const SITUATIONS = [
-  ["", "Todas"], ["pending", "A conciliar"], ["nosuggestion", "A conciliar sem sugestão"], ["matched", "Conciliadas"], ["ignored", "Fora da conciliação"]
-] as const;
+/** Filtros no cabeçalho da tabela do extrato (os números do topo também filtram a situação). */
+const SITUATIONS = [["", "Todas"], ["pending", "A conciliar"], ["matched", "Conciliadas"], ["ignored", "Fora"]] as const;
 type Situation = (typeof SITUATIONS)[number][0];
+const KINDS = [["", "Todos"], ["in", "Entradas"], ["out", "Saídas"]] as const;
+type Kind = (typeof KINDS)[number][0];
+const LINKS = [["", "Todas"], ["suggested", "Com sugestão"], ["nosuggestion", "Sem lançamento"], ["entry", "Com lançamento"], ["contribution", "Com contribuição"]] as const;
+type LinkFilter = (typeof LINKS)[number][0];
+const labelOf = (list: readonly (readonly [string, string])[], value: string) => list.find(([key]) => key === value)?.[1] ?? "";
 
 /** Extrato bancário importado e conciliação com os lançamentos (e as contribuições), direto por aqui. */
 export function TreasuryStatementPanel() {
@@ -144,7 +147,9 @@ export function TreasuryStatementPanel() {
   const [busy, setBusy] = useState(false);
   const [q, setQ] = useState("");
   const [situation, setSituation] = useState<Situation>("");
-  const [kind, setKind] = useState<"" | "in" | "out">("");
+  const [kind, setKind] = useState<Kind>("");
+  const [day, setDay] = useState("");
+  const [link, setLink] = useState<LinkFilter>("");
   const [picking, setPicking] = useState<Line | null>(null);
 
   const load = useCallback(() => api<{ lines: Line[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
@@ -152,14 +157,21 @@ export function TreasuryStatementPanel() {
     .catch((e: Error) => setError(e.message)), [month]);
   useEffect(() => { void load(); }, [load]);
 
-  // Filtro: busca no histórico, documento, data, valor e no que a linha concilia; situação; entrada ou saída.
+  // Filtro de cada coluna: dia; busca no histórico (nome, documento, valor e o que a linha concilia);
+  // entrada ou saída; situação; e se a conciliação tem sugestão, lançamento ou contribuição.
+  const days = useMemo(() => [...new Set(lines.map((l) => l.line_date))].sort(), [lines]);
   const visible = useMemo(() => {
     const terms = plainText(q).split(/\s+/).filter(Boolean);
     return lines.filter((line) => {
       const amount = Number(line.amount_cents);
+      const suggested = line.status === "pending" && (line.suggestions ?? []).length > 0;
+      if (day && line.line_date !== day) return false;
       if (kind === "in" && amount < 0) return false;
       if (kind === "out" && amount >= 0) return false;
-      if (situation === "nosuggestion" ? line.status !== "pending" || (line.suggestions ?? []).length > 0 : situation && line.status !== situation) return false;
+      if (situation && line.status !== situation) return false;
+      if (link === "suggested" && !suggested) return false;
+      if (link === "nosuggestion" && (line.status !== "pending" || suggested)) return false;
+      if ((link === "entry" || link === "contribution") && line.linked?.kind !== link) return false;
       if (!terms.length) return true;
       const value = formatMoney(Math.abs(amount));
       const haystack = plainText([
@@ -167,8 +179,9 @@ export function TreasuryStatementPanel() {
       ].join(" "));
       return terms.every((term) => haystack.includes(term));
     });
-  }, [lines, q, situation, kind]);
-  const filtered = Boolean(q.trim() || situation || kind);
+  }, [lines, q, day, kind, situation, link]);
+  const filtered = Boolean(q.trim() || day || kind || situation || link);
+  const clearFilters = () => { setQ(""); setDay(""); setKind(""); setSituation(""); setLink(""); };
 
   function removeStatement() {
     const files = [...new Set(lines.map((l) => l.filename))].join(", ");
@@ -213,9 +226,7 @@ export function TreasuryStatementPanel() {
     }
   }
 
-  function decide(line: Line, action: "match" | "ignore" | "undo", entryId?: string) {
-    const reason = action === "ignore" ? window.prompt("Motivo para deixar esta linha fora da conciliação:") ?? "" : "";
-    if (action === "ignore" && reason.trim().length < 3) return;
+  function decide(line: Line, action: "match" | "undo", entryId?: string) {
     if (action === "undo" && line.status === "matched" && !window.confirm(
       `Desfazer a conciliação desta linha (${brDate(line.line_date)} · ${formatMoney(Math.abs(Number(line.amount_cents)))})?\n\n`
       + `Ela volta para “A conciliar”. ${line.linked?.kind === "contribution"
@@ -223,7 +234,7 @@ export function TreasuryStatementPanel() {
         : "O lançamento continua em Lançamentos; se ele não deveria existir, arquive-o lá."}`
     )) return;
     setBusy(true); setError(""); setMessage("");
-    void postJson("/api/tesouraria/conciliacao", { line_id: line.id, action, entry_id: entryId, reason })
+    void postJson("/api/tesouraria/conciliacao", { line_id: line.id, action, entry_id: entryId })
       .then(async () => { await load(); setMessage(action === "undo" ? "Conciliação desfeita: a linha voltou para “A conciliar”." : "Conciliação atualizada."); })
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
@@ -237,7 +248,7 @@ export function TreasuryStatementPanel() {
       {message ? <div className="success" role="status">{message}</div> : null}
       <section className="card no-print">
         <div className="filters">
-          <label>Mês<input type="month" value={month} onChange={(e) => setMonth(e.target.value)} /></label>
+          <label>Mês<input type="month" value={month} onChange={(e) => { setMonth(e.target.value); setDay(""); }} /></label>
           <label>Importar extrato (OFX, CSV ou PDF)<input type="file" accept=".ofx,.csv,.pdf,text/csv,application/pdf" onChange={(e) => void importFile(e)} disabled={busy} /></label>
           <button type="button" className="button" onClick={() => window.print()}>⎙ Imprimir</button>
           {caps.delete && lines.length ? <button type="button" className="button danger" onClick={removeStatement} disabled={busy}>🗑 Excluir extrato</button> : null}
@@ -257,32 +268,46 @@ export function TreasuryStatementPanel() {
         ))}
       </div>
       <section className="card">
-        <div className="filters statement-filters no-print">
-          <label>Buscar<input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Nome, histórico, documento ou valor" /></label>
-          <label>Situação
-            <select value={situation} onChange={(e) => setSituation(e.target.value as Situation)}>
-              {SITUATIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          <label>Tipo
-            <select value={kind} onChange={(e) => setKind(e.target.value as "" | "in" | "out")}>
-              <option value="">Entradas e saídas</option>
-              <option value="in">Só entradas</option>
-              <option value="out">Só saídas</option>
-            </select>
-          </label>
-          <p className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</p>
-          {filtered ? <button type="button" className="button" onClick={() => { setQ(""); setSituation(""); setKind(""); }}>Limpar filtro</button> : null}
+        <div className="statement-count no-print">
+          <span className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</span>
+          {filtered ? <button type="button" className="button" onClick={clearFilters}>Limpar filtro</button> : null}
         </div>
         {filtered ? (
           <p className="small print-only">
-            Filtro: {[q.trim() ? `busca “${q.trim()}”` : "", situation ? SITUATIONS.find(([value]) => value === situation)?.[1] : "",
-              kind === "in" ? "só entradas" : kind === "out" ? "só saídas" : ""].filter(Boolean).join(" · ")} — {visible.length} de {lines.length} linha(s)
+            Filtro: {[day ? `dia ${brDate(day)}` : "", q.trim() ? `busca “${q.trim()}”` : "", kind ? labelOf(KINDS, kind).toLowerCase() : "",
+              situation ? labelOf(SITUATIONS, situation).toLowerCase() : "", link ? labelOf(LINKS, link).toLowerCase() : ""].filter(Boolean).join(" · ")} — {visible.length} de {lines.length} linha(s)
           </p>
         ) : null}
         <div className="table-wrap">
-          <table>
-            <thead><tr><th>Data</th><th>Histórico</th><th>Valor</th><th>Situação</th><th className="no-print">Conciliação</th></tr></thead>
+          <table className="statement-table">
+            <thead>
+              <tr>
+                <th data-title="Data">Data
+                  <select className="th-filter" aria-label="Filtrar por dia" value={day} onChange={(e) => setDay(e.target.value)}>
+                    <option value="">Todas</option>
+                    {days.map((d) => <option key={d} value={d}>{brDate(d)}</option>)}
+                  </select>
+                </th>
+                <th data-title="Histórico">Histórico
+                  <input className="th-filter" type="search" aria-label="Buscar no histórico" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Nome, histórico, documento ou valor" />
+                </th>
+                <th data-title="Valor">Valor
+                  <select className="th-filter" aria-label="Filtrar entradas ou saídas" value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
+                    {KINDS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </th>
+                <th data-title="Situação">Situação
+                  <select className="th-filter" aria-label="Filtrar por situação" value={situation} onChange={(e) => setSituation(e.target.value as Situation)}>
+                    {SITUATIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </th>
+                <th data-title="Conciliação" className="no-print">Conciliação
+                  <select className="th-filter" aria-label="Filtrar pela conciliação" value={link} onChange={(e) => setLink(e.target.value as LinkFilter)}>
+                    {LINKS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </th>
+              </tr>
+            </thead>
             <tbody>
               {visible.map((line) => (
                 <tr key={line.id}>
@@ -305,7 +330,6 @@ export function TreasuryStatementPanel() {
                         ))}
                         {!(line.suggestions ?? []).length ? <span className="small muted">Sem lançamento equivalente</span> : null}
                         <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setPicking(line); }}>Vincular…</button>
-                        <button type="button" className="button" disabled={busy} onClick={() => decide(line, "ignore")}>Deixar fora</button>
                       </div>
                     ) : <button type="button" className="button" disabled={busy} onClick={() => decide(line, "undo")}>Desfazer</button>}
                   </td>

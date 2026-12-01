@@ -13,7 +13,8 @@ export function labelTables(root: ParentNode) {
     const headRow = table.tHead?.rows[table.tHead.rows.length - 1];
     if (!headRow || headRow.cells.length < 2) continue;
     const heads: string[] = [];
-    for (const cell of headRow.cells) for (let i = 0; i < (cell.colSpan || 1); i++) heads.push(cell.textContent?.trim() ?? "");
+    // `data-title` vale quando o cabeçalho também tem filtro (o texto do select não entra no rótulo).
+    for (const cell of headRow.cells) for (let i = 0; i < (cell.colSpan || 1); i++) heads.push(cell.getAttribute("data-title") ?? cell.textContent?.trim() ?? "");
     const rows = [...table.tBodies].flatMap((body) => [...body.rows]);
     // Grade de botões (chamada com um botão por dia): fica como tabela.
     if (rows.some((row) => row.querySelectorAll("button").length > 4)) continue;

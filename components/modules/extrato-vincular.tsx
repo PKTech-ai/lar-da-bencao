@@ -125,6 +125,17 @@ export function LinkLineDialog({ line, onClose, onDone }: { line: StatementLine;
             {tab === "contribution" && data.capabilities.contribution
               ? <ContributionPicker line={line} data={data} month={month} setMonth={setMonth} who={who} setWho={setWho} busy={busy} send={send} />
               : null}
+            {/* Exceção (ex.: transferência entre contas da Casa): fica aqui, fora da linha da tabela. */}
+            <details className="statement-ignore">
+              <summary>Deixar esta linha fora da conciliação</summary>
+              <form onSubmit={(event) => {
+                event.preventDefault();
+                send({ action: "ignore", reason: String(new FormData(event.currentTarget).get("reason") ?? "").trim() }, "Linha deixada fora da conciliação.");
+              }}>
+                <label>Motivo *<input name="reason" required minLength={3} maxLength={500} placeholder="Ex.: transferência entre contas da Casa" /></label>
+                <button type="submit" className="button" disabled={busy}>Deixar fora</button>
+              </form>
+            </details>
           </>
         )}
       </div>
