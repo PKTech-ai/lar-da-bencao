@@ -21,10 +21,13 @@
 .classify-fields select, .classify-fields input { width: 100%; min-width: 0; font-weight: 400; }
 .classify-status { min-height: 18px; color: var(--success); }
 .classify-status.is-error { color: var(--danger, #b42318); }
+.classify-status.is-missing { color: var(--warning, #b54708); font-weight: 700; }
+.classify-worker { display: grid; grid-template-columns: minmax(0, 1fr) minmax(190px, 210px); gap: 8px; }
 @media (max-width: 720px) {
   .classify-public { padding: 0; }
   .classify-public .auth-card { border-radius: 0; border: 0; min-height: 100vh; }
   .classify-filters { grid-template-columns: 1fr 1fr; }
   .classify-filters label:first-child { grid-column: 1 / -1; }
   .classify-line { grid-template-columns: 1fr; gap: 10px; }
+  .classify-worker { grid-template-columns: 1fr; }
 }

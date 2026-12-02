@@ -14,6 +14,8 @@ export type StatementLine = {
   /** Classificação feita pelo link do extrato (o administrativo escolhe a conta; a Tesouraria lança). */
   class_kind: "account" | "contribution" | null; class_account_code: string | null; class_account_name: string | null;
   class_note: string; classified_name: string; classified_day: string | null;
+  /** Mensalidade classificada pelo link: de quem é e de que mês. */
+  class_worker_id: string | null; class_worker_name: string | null; class_month: string | null;
   linked: { kind: "entry"; date: string; description: string; account: string } | { kind: "contribution"; worker: string; month: string } | null;
   suggestions: { id: string; entry_date: string; description: string; amount_cents: string; nature: string }[] | null;
 };
@@ -74,7 +76,7 @@ export function LinkLineDialog({ line, onClose, onDone }: { line: StatementLine;
   const ref = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<Candidates | null>(null);
   const [tab, setTab] = useState<Tab | null>(null);
-  const [month, setMonth] = useState(line.line_date.slice(0, 7));
+  const [month, setMonth] = useState(line.class_month ?? line.line_date.slice(0, 7));
   const [who, setWho] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -123,7 +125,8 @@ export function LinkLineDialog({ line, onClose, onDone }: { line: StatementLine;
           <span>{line.description}</span>
           {line.class_kind || line.class_note ? (
             <span className="small">
-              Classificada por {line.classified_name || "link"}: {line.class_kind === "contribution" ? "mensalidade de trabalhador"
+              Classificada por {line.classified_name || "link"}: {line.class_kind === "contribution"
+                ? (line.class_worker_name ? `mensalidade de ${line.class_worker_name} (${monthLabel(line.class_month ?? "")})` : "mensalidade de trabalhador")
                 : line.class_kind === "account" ? `${line.class_account_code} — ${line.class_account_name ?? ""}` : "sem conta"}{line.class_note ? ` · “${line.class_note}”` : ""}
             </span>
           ) : null}
@@ -253,15 +256,19 @@ function ContributionPicker({ line, data, month, setMonth, who, setWho, busy, se
 }) {
   const value = Math.abs(Number(line.amount_cents));
   const tokens = useMemo(() => nameTokens(line.description), [line.description]);
-  // Primeiro os nomes parecidos com o histórico; depois quem tem o valor combinado igual ao da linha.
-  // Sem busca, se algum nome combina, só eles aparecem (para não clicar na pessoa errada).
+  // Primeiro quem foi escolhido pelo link do extrato; depois os nomes parecidos com o histórico e quem tem o valor
+  // combinado igual ao da linha. Sem busca, se algum nome combina, só eles aparecem (para não clicar na pessoa errada).
+  const chosen = line.class_kind === "contribution" ? line.class_worker_id : null;
   const list = useMemo(() => {
     const terms = plain(who).split(/\s+/).filter(Boolean);
-    const scored = data.contributions.workers.map((w) => ({ ...w, score: nameScore(tokens, w.full_name), sameValue: Number(w.expected_cents) === value }));
-    const sorted = scored.sort((a, b) => b.score - a.score || Number(b.sameValue) - Number(a.sameValue) || a.full_name.localeCompare(b.full_name, "pt-BR"));
+    const scored = data.contributions.workers.map((w) => ({
+      ...w, chosen: w.worker_id === chosen, score: nameScore(tokens, w.full_name), sameValue: Number(w.expected_cents) === value
+    }));
+    const sorted = scored.sort((a, b) => Number(b.chosen) - Number(a.chosen) || b.score - a.score || Number(b.sameValue) - Number(a.sameValue)
+      || a.full_name.localeCompare(b.full_name, "pt-BR"));
     if (terms.length) return sorted.filter((w) => terms.every((t) => plain(w.full_name).includes(t)));
-    return (sorted.some((w) => w.score > 0) ? sorted.filter((w) => w.score > 0) : sorted).slice(0, 8);
-  }, [data.contributions.workers, tokens, who, value]);
+    return (sorted.some((w) => w.chosen || w.score > 0) ? sorted.filter((w) => w.chosen || w.score > 0) : sorted).slice(0, 8);
+  }, [data.contributions.workers, tokens, who, value, chosen]);
   const closed = data.contributions.status !== "Aberto";
 
   return (
@@ -280,10 +287,10 @@ function ContributionPicker({ line, data, month, setMonth, who, setWho, busy, se
               : `recebido ${formatMoney(paid)}${w.paid_date ? ` em ${brDate(w.paid_date)}` : ""}${state === "different" ? " — valor diferente desta linha" : ""}`;
           return (
             <div key={w.worker_id} className="quick-item quick-loan">
-              <span><b>{w.full_name}</b><small>Combinado {formatMoney(w.expected_cents)} · {situation}</small></span>
+              <span><b>{w.full_name}</b><small>{w.chosen ? `Escolhido por ${line.classified_name || "link"} · ` : ""}Combinado {formatMoney(w.expected_cents)} · {situation}</small></span>
               {state === "open" || state === "paid" ? (
                 <button
-                  type="button" className={index === 0 && (w.score > 0 || who) ? "button primary" : "button"} disabled={busy || (closed && state === "open")}
+                  type="button" className={index === 0 && (w.chosen || w.score > 0 || who) ? "button primary" : "button"} disabled={busy || (closed && state === "open")}
                   onClick={() => send(
                     { action: "contribution", worker_id: w.worker_id, reference_month: month },
                     `Linha conciliada com a contribuição de ${w.full_name} (${monthLabel(month)})${state === "open" ? "; o recebimento foi registrado em Contribuições" : ""}.`

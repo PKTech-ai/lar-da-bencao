@@ -10,7 +10,7 @@ import { CONTRIBUTION_ACCOUNT, guessPaymentMethod } from "@/lib/extrato-concilia
 import { sha256hex } from "@/lib/ingressos/acesso";
 import { COST_CENTERS } from "@/lib/resources/defs/tesouraria";
 import {
-  assertPostingAccount, auditLine, launchForLine, LINE_COLUMNS, monthSchema, naturesFor, requireTreasury, wrongSideMessage, type LineRow
+  assertPostingAccount, auditLine, launchForLine, LINE_COLUMNS, linkContribution, monthSchema, naturesFor, requireTreasury, wrongSideMessage, type LineRow
 } from "@/lib/treasury";
 import { HAS_SUGGESTION, requireLaunch } from "@/lib/treasury-rules";
 
@@ -18,7 +18,8 @@ import { HAS_SUGGESTION, requireLaunch } from "@/lib/treasury-rules";
  * Link para classificar o extrato do mês, para quem sabe o que é cada movimento (ex.: o administrativo), sem login:
  * quem tem o link entra direto, sem senha (o token é longo e aleatório; vale 7 dias e pode ser cancelado).
  * Pelo link aparecem só as linhas a conciliar sem lançamento igual, e a pessoa escolhe a conta do plano de contas
- * (ou "mensalidade de trabalhador") com uma observação. Nada é lançado: a Tesouraria confere e lança.
+ * (ou "mensalidade de trabalhador", com o trabalhador e o mês) com uma observação. Nada é lançado: a Tesouraria
+ * confere e lança (a mensalidade vai para a contribuição do trabalhador, na tela Contribuições).
  */
 
 export const SHARE_DAYS = 7;
@@ -31,8 +32,11 @@ type ShareRow = { id: string; reference_month: string; recipient: string; expire
 type SharedLine = {
   id: string; line_date: string; description: string; amount_cents: string; document: string;
   class_kind: "account" | "contribution" | null; class_account_code: string | null; class_note: string;
+  class_worker_id: string | null; class_month: string | null;
 };
 type SharedAccount = { code: string; name: string; nature: string; account_group: string };
+/** Pelo link vai só o nome de cada trabalhador ativo (sem valor combinado nem o que pagou). */
+type SharedWorker = { id: string; full_name: string };
 
 // ---------- Tesouraria: gerar, listar e cancelar ----------
 
@@ -114,12 +118,15 @@ export async function openShare(token: string) {
   return share;
 }
 
-/** O que a pessoa do link vê: as linhas a conciliar do mês sem lançamento igual e as contas que pode escolher. */
+/**
+ * O que a pessoa do link vê: as linhas a conciliar do mês sem lançamento igual, as contas que pode escolher e,
+ * para a mensalidade, os nomes dos trabalhadores ativos.
+ */
 export async function sharedLines(share: ShareRow) {
-  const [lines, accounts] = await Promise.all([
+  const [lines, accounts, workers] = await Promise.all([
     query<SharedLine>(
       `select l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document,
-              l.class_kind, l.class_account_code, l.class_note
+              l.class_kind, l.class_account_code, l.class_note, l.class_worker_id, l.class_month
          from app.bank_statement_lines l join app.bank_statements s on s.id = l.statement_id
         where s.reference_month = $1 and l.status = 'pending' and not ${HAS_SUGGESTION}
         order by l.line_date, l.id`,
@@ -129,16 +136,23 @@ export async function sharedLines(share: ShareRow) {
       `select code, name, nature, account_group from app.financial_accounts
         where not is_parent and active and code <> $1 and nature in ('Receita', 'Despesa', 'Transferência') order by code`,
       [CONTRIBUTION_ACCOUNT]
-    )
+    ),
+    query<SharedWorker>("select id, full_name from app.workers where status = 'active' order by full_name")
   ]);
-  return { month: share.reference_month, recipient: share.recipient, expires_at: share.expires_at, lines: lines.rows, accounts: accounts.rows };
+  return {
+    month: share.reference_month, recipient: share.recipient, expires_at: share.expires_at,
+    lines: lines.rows, accounts: accounts.rows, workers: workers.rows
+  };
 }
 
 const classifySchema = z.object({
   line_id: z.string().uuid("Linha inválida."),
   kind: z.enum(["account", "contribution", ""]),
   account_code: z.string().trim().max(12).default(""),
-  note: z.string().trim().max(300, "A observação pode ter até 300 letras.").default("")
+  note: z.string().trim().max(300, "A observação pode ter até 300 letras.").default(""),
+  // Mensalidade: de quem é e de que mês (sem mês, o da linha).
+  worker_id: z.string().uuid("Trabalhador inválido.").or(z.literal("")).default(""),
+  month: monthSchema.or(z.literal("")).default("")
 });
 
 /** Guarda a classificação de uma linha (ou apaga, com `kind` vazio e sem observação). Não lança nada. */
@@ -154,9 +168,18 @@ export async function classifyLine(share: ShareRow, body: unknown) {
     if (line.status !== "pending") throw new AppError("Esta linha já foi conciliada pela Tesouraria. Recarregue a página.", 409, "ALREADY_DECIDED");
     const amount = Number(line.amount_cents);
     let what = "classificação apagada";
+    let workerId: string | null = null;
+    let month: string | null = null;
     if (input.kind === "contribution") {
       if (amount < 0) throw new AppError("Mensalidade de trabalhador é entrada, e esta linha é uma saída.");
       what = "mensalidade de trabalhador";
+      if (input.worker_id) {
+        const worker = await client.query<{ full_name: string }>("select full_name from app.workers where id = $1 and status = 'active'", [input.worker_id]);
+        if (!worker.rows[0]) throw new AppError("Trabalhador não encontrado entre os ativos. Escolha de novo.", 404, "NOT_FOUND");
+        workerId = input.worker_id;
+        month = input.month || line.line_date.slice(0, 7);
+        what = `mensalidade de ${worker.rows[0].full_name} (${month.split("-").reverse().join("/")})`;
+      }
     } else if (input.kind === "account") {
       if (input.account_code === CONTRIBUTION_ACCOUNT) throw new AppError("Para mensalidade, escolha “Mensalidade de trabalhador”.");
       const account = await assertPostingAccount(client, input.account_code);
@@ -169,17 +192,20 @@ export async function classifyLine(share: ShareRow, body: unknown) {
     await client.query(
       `update app.bank_statement_lines
           set class_kind = $2, class_account_code = $3, class_note = $4, classified_at = $5::timestamptz,
-              classified_share = $6, classified_name = $7
+              classified_share = $6, classified_name = $7, class_worker_id = $8, class_month = $9
         where id = $1`,
       [line.id, input.kind || null, input.kind === "account" ? input.account_code : null, input.note,
-        empty ? null : new Date().toISOString(), empty ? null : share.id, empty ? "" : share.recipient]
+        empty ? null : new Date().toISOString(), empty ? null : share.id, empty ? "" : share.recipient, workerId, month]
     );
     await appendAudit(null, {
       category: "Edição", action: "Linha do extrato classificada pelo link", module: MODULE, section: SECTION,
       entityType: "tesouraria-extrato-linha", entityId: line.id,
       details: `${line.line_date} · ${line.description} · ${amount / 100} · ${what}${input.note ? ` · “${input.note}”` : ""} · por ${share.recipient} pelo link`
     }, client);
-    return { class_kind: input.kind || null, class_account_code: input.kind === "account" ? input.account_code : null, class_note: input.note };
+    return {
+      class_kind: input.kind || null, class_account_code: input.kind === "account" ? input.account_code : null, class_note: input.note,
+      class_worker_id: workerId, class_month: month
+    };
   });
 }
 
@@ -187,34 +213,51 @@ export async function classifyLine(share: ShareRow, body: unknown) {
 
 const launchSchema = z.object({
   line_ids: z.array(z.string().uuid()).min(1, "Nenhuma linha para lançar.").max(300, "Lance no máximo 300 linhas por vez."),
-  centers: z.record(z.string(), z.enum(COST_CENTERS, { message: "Escolha o centro de custo de cada conta." }))
+  centers: z.record(z.string(), z.enum(COST_CENTERS, { message: "Escolha o centro de custo de cada conta." })).default({})
 });
 
 /**
- * Lança as linhas classificadas com conta: cada uma vira o seu lançamento (data, valor e documento da linha, origem
- * Banco), com a conta escolhida pelo link, o centro de custo escolhido aqui para cada conta e a forma adivinhada pelo
- * histórico. A observação de quem classificou entra na descrição. Tudo ou nada.
+ * Lança as linhas classificadas: a com conta vira o seu lançamento (data, valor e documento da linha, origem Banco),
+ * com a conta escolhida pelo link, o centro de custo escolhido aqui para cada conta e a forma adivinhada pelo
+ * histórico (a observação de quem classificou entra na descrição); a mensalidade com trabalhador registra o
+ * recebimento na contribuição dele no mês escolhido (ficha financeira, tela Contribuições) e concilia a linha com ela.
+ * Tudo ou nada.
  */
 export async function launchClassified(actor: Actor, body: unknown) {
   const input = launchSchema.parse(body);
-  await requireLaunch(actor);
   const ids = [...new Set(input.line_ids)];
   return transaction(async (client) => {
-    type Row = LineRow & { class_kind: string | null; class_account_code: string | null; class_note: string; classified_name: string; classified_day: string | null; has_suggestion: boolean };
+    type Row = LineRow & {
+      class_kind: string | null; class_account_code: string | null; class_note: string; classified_name: string; classified_day: string | null;
+      class_worker_id: string | null; class_month: string | null; has_suggestion: boolean;
+    };
     const found = await client.query<Row>(
-      `select ${LINE_COLUMNS}, l.class_kind, l.class_account_code, l.class_note, l.classified_name,
+      `select ${LINE_COLUMNS}, l.class_kind, l.class_account_code, l.class_note, l.classified_name, l.class_worker_id, l.class_month,
               to_char(l.classified_at at time zone 'America/Manaus','YYYY-MM-DD') as classified_day, ${HAS_SUGGESTION} as has_suggestion
          from app.bank_statement_lines l join app.bank_statements s on s.id = l.statement_id
         where l.id = any($1::uuid[]) order by l.line_date, l.id for update of l`,
       [ids]
     );
     if (found.rowCount !== ids.length) throw new AppError("Alguma linha não foi encontrada. Recarregue a página.", 404, "NOT_FOUND");
+    // Lançamento novo pede a permissão de Lançamentos; mensalidade, a de Contribuições.
+    if (found.rows.some((l) => l.class_kind !== "contribution")) await requireLaunch(actor);
+    if (found.rows.some((l) => l.class_kind === "contribution")) await requireTreasury(actor, "update", "contribuicoes");
     let total = 0;
+    let contributions = 0;
     for (const line of found.rows) {
       const where = `A linha de ${brDate(line.line_date)} (${line.description.slice(0, 50)})`;
+      const by = line.classified_name || "link do extrato";
       if (line.status !== "pending") throw new AppError(`${where} já foi decidida. Recarregue a página.`, 409, "ALREADY_DECIDED");
-      if (line.class_kind !== "account" || !line.class_account_code) throw new AppError(`${where} não está classificada com uma conta.`);
       if (line.has_suggestion) throw new AppError(`${where} já tem lançamento com o mesmo valor. Concilie essa pela sugestão.`, 409, "HAS_SUGGESTION");
+      if (line.class_kind === "contribution") {
+        if (!line.class_worker_id || !line.class_month) throw new AppError(`${where} é mensalidade, mas falta escolher o trabalhador. Use “Vincular…” nela.`);
+        const linked = await linkContribution(client, actor, line, line.class_worker_id, line.class_month);
+        await auditLine(client, actor, line, "Conciliação de extrato bancário", `pela classificação de ${by} · com ${linked}`);
+        total += Math.abs(Number(line.amount_cents));
+        contributions += 1;
+        continue;
+      }
+      if (line.class_kind !== "account" || !line.class_account_code) throw new AppError(`${where} não está classificada com uma conta.`);
       const center = input.centers[line.class_account_code];
       if (!center) throw new AppError(`Escolha o centro de custo da conta ${line.class_account_code}.`);
       const description = (line.class_note ? `${line.class_note} — ${line.description}` : line.description).slice(0, 250);
@@ -223,9 +266,9 @@ export async function launchClassified(actor: Actor, body: unknown) {
         notes: `Classificado por ${line.classified_name || "link do extrato"}${line.classified_day ? ` em ${brDate(line.classified_day)}` : ""} pelo link do extrato.`
       });
       await auditLine(client, actor, line, "Conciliação de extrato bancário",
-        `pela classificação de ${line.classified_name || "link do extrato"} · novo lançamento ${line.class_account_code} ${account.name}`);
+        `pela classificação de ${by} · novo lançamento ${line.class_account_code} ${account.name}`);
       total += Math.abs(Number(line.amount_cents));
     }
-    return { launched: found.rows.length, total_cents: total };
+    return { launched: found.rows.length, contributions, total_cents: total };
   });
 }

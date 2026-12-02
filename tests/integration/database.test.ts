@@ -1120,6 +1120,90 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect(classified.rowCount).toBe(4);
   });
 
+  it("extrato bancário: mensalidade pelo link com o trabalhador e o mês — ao lançar, o recebimento entra na contribuição dele", async () => {
+    const statement = await import("@/app/api/tesouraria/extrato/route");
+    const reconcile = await import("@/app/api/tesouraria/conciliacao/route");
+    const linkRoute = await import("@/app/api/tesouraria/extrato-link/route");
+    const share = await import("@/lib/treasury-share");
+    current.actor = await createActor("tesoureiro");
+    // Anos 1980–1999, de fevereiro em diante (o mês anterior fica no mesmo ano).
+    const month = `19${80 + Math.floor(Math.random() * 20)}-${String(2 + Math.floor(Math.random() * 11)).padStart(2, "0")}`;
+    const [y, m] = [month.slice(0, 4), month.slice(5)];
+    const prev = `${y}-${String(Number(m) - 1).padStart(2, "0")}`;
+    const tag = randomUUID().slice(0, 6).toUpperCase();
+    const worker = (await query<{ id: string }>(
+      "insert into app.workers (full_name, status, contribution_cents) values ($1,'active',5000) returning id", [`Katia ${tag} Mensal`]
+    )).rows[0].id;
+    const inactive = (await query<{ id: string }>("insert into app.workers (full_name, status) values ($1,'inactive') returning id", [`Fora ${tag}`])).rows[0].id;
+    const csv = ["Data;Histórico;Valor;Documento",
+      `05/${m}/${y};Pix - Recebido KATIA ${tag};47,00;M1${tag}`,
+      `06/${m}/${y};Pix - Recebido ALGUEM ${tag};47,00;M2${tag}`,
+      `07/${m}/${y};Pix - Recebido KATIA ${tag};47,00;M3${tag}`].join("\n");
+    expect((await statement.POST(json("POST", { reference_month: month, filename: "extrato.csv", format: "CSV", content: csv }))).status).toBe(201);
+    const { url } = await (await linkRoute.POST(json("POST", { action: "create", month, recipient: "Administrativo" }))).json();
+    const opened = await share.openShare(url.split("/classificar/")[1]);
+    const data = await share.sharedLines(opened);
+    // Pelo link vai só o nome de quem está ativo (sem valor combinado nem o que pagou).
+    const listedWorker = data.workers.find((w: { id: string }) => w.id === worker);
+    expect(listedWorker).toEqual({ id: worker, full_name: `Katia ${tag} Mensal` });
+    expect(data.workers.some((w: { id: string }) => w.id === inactive)).toBe(false);
+    const ours = (doc: string) => (data.lines.find((l: { document: string }) => l.document === `${doc}${tag}`) as { id: string }).id;
+
+    // Trabalhador fora dos ativos é recusado; sem mês, vale o mês da linha; trocar para conta apaga o trabalhador.
+    await expect(share.classifyLine(opened, { line_id: ours("M1"), kind: "contribution", worker_id: inactive })).rejects.toMatchObject({ status: 404 });
+    expect(await share.classifyLine(opened, { line_id: ours("M1"), kind: "contribution", worker_id: worker, note: "mensalidade" }))
+      .toMatchObject({ class_kind: "contribution", class_worker_id: worker, class_month: month });
+    await share.classifyLine(opened, { line_id: ours("M2"), kind: "contribution", worker_id: worker });
+    expect(await share.classifyLine(opened, { line_id: ours("M2"), kind: "account", account_code: "1.04.02", worker_id: worker }))
+      .toMatchObject({ class_kind: "account", class_worker_id: null, class_month: null });
+    await share.classifyLine(opened, { line_id: ours("M2"), kind: "contribution" });
+    await share.classifyLine(opened, { line_id: ours("M3"), kind: "contribution", worker_id: worker, month: prev });
+
+    const listed = await (await statement.GET(json("GET", undefined, `https://app.test/x?month=${month}`))).json();
+    const line = (doc: string) => listed.lines.find((l: { document: string }) => l.document === `${doc}${tag}`);
+    expect(line("M1")).toMatchObject({ class_kind: "contribution", class_worker_id: worker, class_worker_name: `Katia ${tag} Mensal`, class_month: month });
+    expect(line("M2")).toMatchObject({ class_kind: "contribution", class_worker_id: null, class_month: null });
+    expect(line("M3")).toMatchObject({ class_worker_id: worker, class_month: prev });
+
+    // Mensalidade sem o trabalhador não lança — e, tudo ou nada, a outra também não entra.
+    expect((await reconcile.POST(json("POST", { action: "classified", line_ids: [line("M1").id, line("M2").id] }))).status).toBe(400);
+    const contributions = () => query<{ reference_month: string; expected_cents: string; paid_cents: string; paid_date: string; payment_method: string; id: string }>(
+      `select id, reference_month, expected_cents::text, paid_cents::text, to_char(paid_date,'YYYY-MM-DD') as paid_date, payment_method
+         from app.treasury_contributions where worker_id = $1 order by reference_month`, [worker]
+    );
+    expect((await contributions()).rowCount).toBe(0);
+
+    // Com o trabalhador: o recebimento entra na contribuição dele, no mês escolhido, e a linha fica conciliada com ela.
+    const launched = await reconcile.POST(json("POST", { action: "classified", line_ids: [line("M1").id, line("M3").id] }));
+    expect(launched.status).toBe(200);
+    expect(await launched.json()).toMatchObject({ launched: 2, contributions: 2, total_cents: 9400 });
+    const rows = (await contributions()).rows;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ reference_month: prev, expected_cents: "5000", paid_cents: "4700", paid_date: `${y}-${m}-07`, payment_method: "PIX" });
+    expect(rows[1]).toMatchObject({ reference_month: month, expected_cents: "5000", paid_cents: "4700", paid_date: `${y}-${m}-05`, payment_method: "PIX" });
+    const decided = await query<{ document: string; status: string; entry_id: string | null; contribution_id: string | null }>(
+      "select document, status, entry_id, contribution_id from app.bank_statement_lines where id = any($1::uuid[]) order by document", [[line("M1").id, line("M3").id]]
+    );
+    expect(decided.rows).toEqual([
+      { document: `M1${tag}`, status: "matched", entry_id: null, contribution_id: rows[1].id },
+      { document: `M3${tag}`, status: "matched", entry_id: null, contribution_id: rows[0].id }
+    ]);
+    const audit = await query<{ details: string }>(
+      "select details from app.audit_events where action = 'Conciliação de extrato bancário' and entity_id = $1", [line("M1").id]
+    );
+    expect(audit.rows[0].details).toContain(`pela classificação de Administrativo · com contribuição de Katia ${tag} Mensal`);
+
+    // Lançada, a linha não pode ser lançada de novo.
+    expect((await reconcile.POST(json("POST", { action: "classified", line_ids: [line("M1").id] }))).status).toBe(409);
+
+    // Ficha excluída antes de lançar: a linha só perde o trabalhador (e a exclusão não trava).
+    const gone = (await query<{ id: string }>("insert into app.workers (full_name, status) values ($1,'active') returning id", [`Sai ${tag}`])).rows[0].id;
+    await share.classifyLine(opened, { line_id: ours("M2"), kind: "contribution", worker_id: gone });
+    await query("select app.delete_worker_ficha($1)", [gone]);
+    expect((await query("select class_kind, class_worker_id from app.bank_statement_lines where id = $1", [ours("M2")])).rows[0])
+      .toEqual({ class_kind: "contribution", class_worker_id: null });
+  });
+
   it("whatsapp: só entra na fila com consentimento e o envio é registrado", async () => {
     const queue = await import("@/app/api/whatsapp/route");
     const item = await import("@/app/api/whatsapp/[id]/route");

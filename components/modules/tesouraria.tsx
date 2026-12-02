@@ -197,8 +197,10 @@ export function TreasuryStatementPanel() {
   const batchSkipped = visible.filter((l) => l.status === "pending" && (l.suggestions ?? []).length).length;
   // Entradas e saídas juntas não vão no mesmo lote (uma conta não serve às duas).
   const batchOneSide = new Set(batchable.map((l) => Number(l.amount_cents) > 0)).size === 1;
-  // Classificadas pelo link com conta, a conciliar e sem lançamento igual: a Tesouraria confere e lança.
-  const classifiedReady = useMemo(() => lines.filter((l) => l.status === "pending" && l.class_kind === "account" && !(l.suggestions ?? []).length), [lines]);
+  // Classificadas pelo link, a conciliar e sem lançamento igual: com conta (quem pode lançar) ou mensalidade com o
+  // trabalhador escolhido (quem pode mexer em Contribuições). A Tesouraria confere e lança.
+  const classifiedReady = useMemo(() => lines.filter((l) => l.status === "pending" && !(l.suggestions ?? []).length
+    && ((l.class_kind === "account" && caps.launch) || (l.class_kind === "contribution" && Boolean(l.class_worker_id) && caps.contribution))), [lines, caps.launch, caps.contribution]);
   const activeShares = shares.filter((s) => s.active).length;
   const clearFilters = () => { setQ(""); setDay(""); setKind(""); setSituation(""); setLink(""); };
 
@@ -299,7 +301,7 @@ export function TreasuryStatementPanel() {
         <div className="statement-count no-print">
           <span className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</span>
           {filtered ? <button type="button" className="button" onClick={clearFilters}>Limpar filtro</button> : null}
-          {caps.launch && classifiedReady.length ? (
+          {classifiedReady.length ? (
             <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setLaunching(classifiedReady); }}>
               Lançar as classificadas ({classifiedReady.length})
             </button>

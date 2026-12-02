@@ -21,10 +21,15 @@ const monthLabel = (month: string) => month.split("-").reverse().join("/");
 const dateTime = (iso: string) => new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Manaus" }).format(new Date(iso));
 const DEFAULT_CENTER = "Institucional / Administração";
 
+/** Texto da mensalidade classificada pelo link: de quem e de que mês (ou que falta escolher o trabalhador). */
+const contributionText = (line: StatementLine) => (line.class_worker_name
+  ? `mensalidade de ${line.class_worker_name} (${monthLabel(line.class_month ?? "")})`
+  : "mensalidade de trabalhador (sem o trabalhador)");
+
 /** Texto da classificação feita pelo link (tabela, busca e conferência). */
 export function classifiedText(line: StatementLine) {
   if (!line.class_kind && !line.class_note) return "";
-  const what = line.class_kind === "contribution" ? "mensalidade de trabalhador"
+  const what = line.class_kind === "contribution" ? contributionText(line)
     : line.class_kind === "account" ? `${line.class_account_code} — ${line.class_account_name ?? ""}` : "sem conta";
   return `${what}${line.class_note ? ` · “${line.class_note}”` : ""}`;
 }
@@ -135,23 +140,39 @@ export function ShareDialog({ month, shares, onClose, onChanged }: {
   );
 }
 
-/** Conferir e lançar as linhas classificadas com conta: um centro de custo por conta; cada linha vira o seu lançamento. */
+const sumOf = (list: StatementLine[]) => list.reduce((sum, l) => sum + Math.abs(Number(l.amount_cents)), 0);
+
+/**
+ * Conferir e lançar as linhas classificadas: com conta, um centro de custo por conta e cada linha vira o seu
+ * lançamento; mensalidade com o trabalhador, o recebimento entra na contribuição dele (tela Contribuições).
+ */
 export function ClassifiedDialog({ lines, onClose, onDone }: { lines: StatementLine[]; onClose: () => void; onDone: (message: string) => void }) {
+  const monthly = useMemo(() => lines.filter((l) => l.class_kind === "contribution"), [lines]);
   const groups = useMemo(() => {
     const map = new Map<string, StatementLine[]>();
-    for (const line of lines) map.set(line.class_account_code ?? "", [...(map.get(line.class_account_code ?? "") ?? []), line]);
+    for (const line of lines) {
+      if (line.class_kind !== "account") continue;
+      map.set(line.class_account_code ?? "", [...(map.get(line.class_account_code ?? "") ?? []), line]);
+    }
     return [...map.entries()];
   }, [lines]);
   const [centers, setCenters] = useState<Record<string, string>>(() => Object.fromEntries(groups.map(([code]) => [code, DEFAULT_CENTER])));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const total = lines.reduce((sum, l) => sum + Math.abs(Number(l.amount_cents)), 0);
+  const total = sumOf(lines);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true); setError("");
-    void postJson<{ launched: number; total_cents: number }>("/api/tesouraria/conciliacao", { action: "classified", line_ids: lines.map((l) => l.id), centers })
-      .then((result) => onDone(`${result.launched} ${result.launched === 1 ? "linha lançada e conciliada" : "linhas lançadas e conciliadas"} com as contas classificadas (${formatMoney(result.total_cents)}).`))
+    void postJson<{ launched: number; contributions: number; total_cents: number }>("/api/tesouraria/conciliacao", { action: "classified", line_ids: lines.map((l) => l.id), centers })
+      .then((result) => {
+        const entries = result.launched - result.contributions;
+        const parts = [
+          entries ? `${entries} ${entries === 1 ? "linha lançada" : "linhas lançadas"} nas contas classificadas` : "",
+          result.contributions ? `${result.contributions} ${result.contributions === 1 ? "mensalidade registrada" : "mensalidades registradas"} na contribuição do trabalhador` : ""
+        ].filter(Boolean);
+        onDone(`${parts.join(" e ")}, já ${result.launched === 1 ? "conciliada" : "conciliadas"} (${formatMoney(result.total_cents)}).`.replace(/^./, (c) => c.toUpperCase()));
+      })
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   }
@@ -159,8 +180,9 @@ export function ClassifiedDialog({ lines, onClose, onDone }: { lines: StatementL
   return (
     <Dialog title={`Lançar as classificadas — ${lines.length} linha(s)`} onClose={onClose}>
       <p className="small muted">
-        Cada linha vira um lançamento com a sua data, valor e documento, origem Banco, na conta escolhida pelo link, já conciliado.
-        A observação de quem classificou entra na descrição. Confira e escolha o centro de custo de cada conta. Total {formatMoney(total)}.
+        {groups.length ? "Cada linha com conta vira um lançamento com a sua data, valor e documento, origem Banco, na conta escolhida pelo link, já conciliado. A observação de quem classificou entra na descrição. Confira e escolha o centro de custo de cada conta. " : ""}
+        {monthly.length ? "Cada mensalidade entra como recebida na contribuição do trabalhador, no mês escolhido (tela Contribuições), com a data e o valor da linha, já conciliada. " : ""}
+        Total {formatMoney(total)}.
       </p>
       {error ? <div className="error" role="alert">{error}</div> : null}
       <form className="form-stack" onSubmit={submit}>
@@ -184,6 +206,19 @@ export function ClassifiedDialog({ lines, onClose, onDone }: { lines: StatementL
             </label>
           </fieldset>
         ))}
+        {monthly.length ? (
+          <fieldset className="statement-class-group">
+            <legend>Mensalidade de trabalhador · {monthly.length} linha(s) · {formatMoney(sumOf(monthly))}</legend>
+            <ul className="statement-batch-list">
+              {monthly.map((l) => (
+                <li key={l.id}>
+                  <span>{brDate(l.line_date)} · <b>{l.class_worker_name}</b> ({monthLabel(l.class_month ?? "")}) · {l.description}{l.class_note ? <em> — “{l.class_note}”</em> : null}</span>
+                  <span>{formatMoney(Math.abs(Number(l.amount_cents)))}</span>
+                </li>
+              ))}
+            </ul>
+          </fieldset>
+        ) : null}
         <div className="row-actions">
           <button type="submit" className="button primary" disabled={busy}>Lançar {lines.length === 1 ? "e conciliar" : `as ${lines.length} e conciliar`}</button>
         </div>

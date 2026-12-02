@@ -452,6 +452,7 @@ export async function statementLines(month: string) {
     `select l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document, l.status, l.entry_id,
             l.contribution_id, l.reason, s.filename, s.format, rr.pattern as rule_pattern,
             l.class_kind, l.class_account_code, ca.name as class_account_name, l.class_note, l.classified_name,
+            l.class_worker_id, cw.full_name as class_worker_name, l.class_month,
             to_char(l.classified_at at time zone 'America/Manaus', 'YYYY-MM-DD') as classified_day,
             case when le.id is not null then jsonb_build_object('kind', 'entry', 'date', to_char(le.entry_date,'YYYY-MM-DD'), 'description', le.description,
                                                                 'account', la.code || ' — ' || la.name)
@@ -473,6 +474,7 @@ export async function statementLines(month: string) {
        left join app.workers lw on lw.id = lc.worker_id
        left join app.bank_statement_rules rr on rr.id = l.rule_id
        left join app.financial_accounts ca on ca.code = l.class_account_code
+       left join app.workers cw on cw.id = l.class_worker_id
       where s.reference_month = $1 order by l.line_date, l.id`,
     [month]
   );
@@ -610,6 +612,55 @@ const brMonth = (month: string) => month.split("-").reverse().join("/");
 const brMoney = (cents: number) => (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
 /**
+ * Concilia a entrada do extrato com a contribuição do trabalhador no mês (a ficha financeira dele, tela Contribuições):
+ * se ainda não há recebimento, a linha registra o recebimento (valor, data e forma) como a tela Contribuições faria;
+ * se já há, só vincula quando o valor confere e a contribuição não está ligada a outra linha.
+ * Serve ao "Vincular…" e ao "Lançar as classificadas" do link do extrato. Devolve o texto para o Dedo-duro.
+ */
+export async function linkContribution(client: PoolClient, actor: Actor, line: LineRow, workerId: string, month: string) {
+  monthSchema.parse(month);
+  const value = Number(line.amount_cents);
+  if (value <= 0) throw new AppError("Só uma entrada do banco pode ser contribuição.");
+  const worker = await client.query<{ full_name: string; contribution_cents: string }>(
+    "select full_name, contribution_cents::text from app.workers where id = $1", [workerId]
+  );
+  if (!worker.rows[0]) throw new AppError("Trabalhador não encontrado.", 404, "NOT_FOUND");
+  const name = worker.rows[0].full_name;
+  const existing = await client.query<{ id: string; paid_cents: string; expected_cents: string; reference: string; notes: string }>(
+    `select id, paid_cents::text, expected_cents::text, reference, notes from app.treasury_contributions
+      where reference_month = $1 and worker_id = $2 for update`,
+    [month, workerId]
+  );
+  const row = existing.rows[0];
+  const paid = Number(row?.paid_cents ?? 0);
+  if (row && paid > 0) {
+    if (paid !== value) {
+      throw new AppError(`A contribuição de ${name} em ${brMonth(month)} já está registrada com ${brMoney(paid)}, diferente desta linha (${brMoney(value)}). Confira em Contribuições.`);
+    }
+    const used = await client.query("select 1 from app.bank_statement_lines where contribution_id = $1 and id <> $2", [row.id, line.id]);
+    if (used.rowCount) throw new AppError(`A contribuição de ${name} em ${brMonth(month)} já está conciliada com outra linha do extrato.`, 409, "ALREADY_LINKED");
+  } else {
+    // Ainda sem recebimento: a linha registra o recebimento (valor, data e forma) como a tela Contribuições faria.
+    const guessed = guessPaymentMethod(line.description);
+    await writeContribution(client, actor, {
+      reference_month: month, worker_id: workerId,
+      expected_cents: row ? Number(row.expected_cents) : Number(worker.rows[0].contribution_cents),
+      paid_cents: value, paid_date: line.line_date,
+      payment_method: guessed === "Débito em Conta" || guessed === "Não informado" ? "Transferência Bancária" : guessed,
+      reference: row?.reference || line.document.slice(0, 120), notes: row?.notes ?? ""
+    });
+  }
+  const contribution = await client.query<{ id: string }>(
+    "select id from app.treasury_contributions where reference_month = $1 and worker_id = $2", [month, workerId]
+  );
+  await client.query(
+    "update app.bank_statement_lines set status = 'matched', entry_id = null, contribution_id = $2, rule_id = null, decided_by = $3, decided_at = now(), reason = '' where id = $1",
+    [line.id, contribution.rows[0].id, actor.id]
+  );
+  return `contribuição de ${name} (${brMonth(month)})${row && paid > 0 ? "" : " · recebimento registrado pela linha"}`;
+}
+
+/**
  * Concilia a linha do extrato: com um lançamento que já existe, com um lançamento novo criado ali mesmo
  * (mesmas regras do cadastro de Lançamentos: conta analítica e caixa do mês aberto) ou com a contribuição de um
  * trabalhador (registrando o recebimento, se ainda não estava); ou deixa a linha fora, ou desfaz.
@@ -658,42 +709,8 @@ export async function reconcileLine(actor: Actor, body: unknown) {
       const { account } = await launchForLine(client, actor, line, entry);
       linked = `novo lançamento ${entry.account_code} ${account.name} — ${entry.description}`;
     } else if (input.action === "contribution") {
-      if (amount <= 0) throw new AppError("Só uma entrada do banco pode ser contribuição.");
       if (!input.worker_id || !input.reference_month) throw new AppError("Escolha o trabalhador e o mês da contribuição.");
-      const worker = await client.query<{ full_name: string; contribution_cents: string }>(
-        "select full_name, contribution_cents::text from app.workers where id = $1", [input.worker_id]
-      );
-      if (!worker.rows[0]) throw new AppError("Trabalhador não encontrado.", 404, "NOT_FOUND");
-      const name = worker.rows[0].full_name;
-      const existing = await client.query<{ id: string; paid_cents: string; expected_cents: string; reference: string; notes: string }>(
-        `select id, paid_cents::text, expected_cents::text, reference, notes from app.treasury_contributions
-          where reference_month = $1 and worker_id = $2 for update`,
-        [input.reference_month, input.worker_id]
-      );
-      const row = existing.rows[0];
-      const paid = Number(row?.paid_cents ?? 0);
-      if (row && paid > 0) {
-        if (paid !== value) {
-          throw new AppError(`A contribuição de ${name} em ${brMonth(input.reference_month)} já está registrada com ${brMoney(paid)}, diferente desta linha (${brMoney(value)}). Confira em Contribuições.`);
-        }
-        const used = await client.query("select 1 from app.bank_statement_lines where contribution_id = $1 and id <> $2", [row.id, line.id]);
-        if (used.rowCount) throw new AppError(`A contribuição de ${name} em ${brMonth(input.reference_month)} já está conciliada com outra linha do extrato.`, 409, "ALREADY_LINKED");
-      } else {
-        // Ainda sem recebimento: a linha registra o recebimento (valor, data e forma) como a tela Contribuições faria.
-        const guessed = guessPaymentMethod(line.description);
-        await writeContribution(client, actor, {
-          reference_month: input.reference_month, worker_id: input.worker_id,
-          expected_cents: row ? Number(row.expected_cents) : Number(worker.rows[0].contribution_cents),
-          paid_cents: value, paid_date: line.line_date,
-          payment_method: guessed === "Débito em Conta" || guessed === "Não informado" ? "Transferência Bancária" : guessed,
-          reference: row?.reference || line.document.slice(0, 120), notes: row?.notes ?? ""
-        });
-      }
-      const contribution = await client.query<{ id: string }>(
-        "select id from app.treasury_contributions where reference_month = $1 and worker_id = $2", [input.reference_month, input.worker_id]
-      );
-      await link(null, contribution.rows[0].id);
-      linked = `contribuição de ${name} (${brMonth(input.reference_month)})${row && paid > 0 ? "" : " · recebimento registrado pela linha"}`;
+      linked = await linkContribution(client, actor, line, input.worker_id, input.reference_month);
     } else if (input.action === "ignore") {
       if (input.reason.length < 3) throw new AppError("Informe o motivo para deixar a linha fora da conciliação.");
       await client.query(
