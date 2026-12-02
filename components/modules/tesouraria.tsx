@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { ClassifiedDialog, classifiedText, ShareDialog, type StatementShare } from "@/components/modules/extrato-link";
 import { BatchDialog, ruledText, StatementRulesPanel, type RuledResult, type StatementRule } from "@/components/modules/extrato-lote";
 import { LinkLineDialog, linkedText, type StatementLine } from "@/components/modules/extrato-vincular";
 import { api, postJson } from "@/lib/client-api";
@@ -134,7 +135,8 @@ const SITUATIONS = [["", "Todas"], ["pending", "A conciliar"], ["matched", "Conc
 type Situation = (typeof SITUATIONS)[number][0];
 const KINDS = [["", "Todos"], ["in", "Entradas"], ["out", "Saídas"]] as const;
 type Kind = (typeof KINDS)[number][0];
-const LINKS = [["", "Todas"], ["suggested", "Com sugestão"], ["nosuggestion", "Sem lançamento"], ["entry", "Com lançamento"], ["contribution", "Com contribuição"]] as const;
+const LINKS = [["", "Todas"], ["suggested", "Com sugestão"], ["nosuggestion", "Sem lançamento"], ["classified", "Classificadas pelo link"],
+  ["unclassified", "Sem classificação"], ["entry", "Com lançamento"], ["contribution", "Com contribuição"]] as const;
 type LinkFilter = (typeof LINKS)[number][0];
 const labelOf = (list: readonly (readonly [string, string])[], value: string) => list.find(([key]) => key === value)?.[1] ?? "";
 
@@ -154,9 +156,12 @@ export function TreasuryStatementPanel() {
   const [picking, setPicking] = useState<Line | null>(null);
   const [rules, setRules] = useState<StatementRule[]>([]);
   const [batch, setBatch] = useState<{ lines: Line[]; skipped: number } | null>(null);
+  const [shares, setShares] = useState<StatementShare[]>([]);
+  const [sharing, setSharing] = useState(false);
+  const [launching, setLaunching] = useState<Line[] | null>(null);
 
-  const load = useCallback(() => api<{ lines: Line[]; rules: StatementRule[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
-    .then((b) => { setLines(b.lines); setRules(b.rules); setCaps(b.capabilities); })
+  const load = useCallback(() => api<{ lines: Line[]; rules: StatementRule[]; shares: StatementShare[]; capabilities: StatementCaps }>(`/api/tesouraria/extrato?month=${month}`)
+    .then((b) => { setLines(b.lines); setRules(b.rules); setShares(b.shares ?? []); setCaps(b.capabilities); })
     .catch((e: Error) => setError(e.message)), [month]);
   useEffect(() => { void load(); }, [load]);
 
@@ -174,12 +179,14 @@ export function TreasuryStatementPanel() {
       if (situation && line.status !== situation) return false;
       if (link === "suggested" && !suggested) return false;
       if (link === "nosuggestion" && (line.status !== "pending" || suggested)) return false;
+      if (link === "classified" && (line.status !== "pending" || !(line.class_kind || line.class_note))) return false;
+      if (link === "unclassified" && (line.status !== "pending" || suggested || line.class_kind || line.class_note)) return false;
       if ((link === "entry" || link === "contribution") && line.linked?.kind !== link) return false;
       if (!terms.length) return true;
       const value = formatMoney(Math.abs(amount));
       const haystack = plainText([
         line.description, line.document, line.filename, brDate(line.line_date), value, value.replace(/\./g, ""), linkedText(line), line.reason,
-        line.rule_pattern ? `regra ${line.rule_pattern}` : ""
+        line.rule_pattern ? `regra ${line.rule_pattern}` : "", classifiedText(line)
       ].join(" "));
       return terms.every((term) => haystack.includes(term));
     });
@@ -188,6 +195,11 @@ export function TreasuryStatementPanel() {
   // Lote: as linhas filtradas que estão a conciliar e não têm lançamento igual (essas vão pela sugestão).
   const batchable = useMemo(() => visible.filter((l) => l.status === "pending" && !(l.suggestions ?? []).length), [visible]);
   const batchSkipped = visible.filter((l) => l.status === "pending" && (l.suggestions ?? []).length).length;
+  // Entradas e saídas juntas não vão no mesmo lote (uma conta não serve às duas).
+  const batchOneSide = new Set(batchable.map((l) => Number(l.amount_cents) > 0)).size === 1;
+  // Classificadas pelo link com conta, a conciliar e sem lançamento igual: a Tesouraria confere e lança.
+  const classifiedReady = useMemo(() => lines.filter((l) => l.status === "pending" && l.class_kind === "account" && !(l.suggestions ?? []).length), [lines]);
+  const activeShares = shares.filter((s) => s.active).length;
   const clearFilters = () => { setQ(""); setDay(""); setKind(""); setSituation(""); setLink(""); };
 
   function removeStatement() {
@@ -258,6 +270,9 @@ export function TreasuryStatementPanel() {
           <label>Mês<input type="month" value={month} onChange={(e) => { setMonth(e.target.value); setDay(""); }} /></label>
           <label>Importar extrato (OFX, CSV ou PDF)<input type="file" accept=".ofx,.csv,.pdf,text/csv,application/pdf" onChange={(e) => void importFile(e)} disabled={busy} /></label>
           <button type="button" className="button" onClick={() => window.print()}>⎙ Imprimir</button>
+          {caps.reconcile && lines.length ? (
+            <button type="button" className="button" onClick={() => { setMessage(""); setSharing(true); }}>🔗 Link para classificar{activeShares ? ` (${activeShares} ativo${activeShares === 1 ? "" : "s"})` : ""}</button>
+          ) : null}
           {caps.delete && lines.length ? <button type="button" className="button danger" onClick={removeStatement} disabled={busy}>🗑 Excluir extrato</button> : null}
         </div>
         <p className="small muted">
@@ -284,7 +299,12 @@ export function TreasuryStatementPanel() {
         <div className="statement-count no-print">
           <span className="small muted" role="status">{filtered ? `${visible.length} de ${lines.length} linha(s)` : `${lines.length} linha(s)`}</span>
           {filtered ? <button type="button" className="button" onClick={clearFilters}>Limpar filtro</button> : null}
-          {filtered && caps.launch && batchable.length ? (
+          {caps.launch && classifiedReady.length ? (
+            <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setLaunching(classifiedReady); }}>
+              Lançar as classificadas ({classifiedReady.length})
+            </button>
+          ) : null}
+          {filtered && caps.launch && batchable.length && batchOneSide ? (
             <button type="button" className="button primary" disabled={busy} onClick={() => { setMessage(""); setBatch({ lines: batchable, skipped: batchSkipped }); }}>
               {batchable.length === 1 ? "Lançar em lote (1)" : `Lançar as ${batchable.length} em lote`}
             </button>
@@ -337,6 +357,9 @@ export function TreasuryStatementPanel() {
                     {line.status === "matched" && line.linked ? <><br /><span className="small muted">com {linkedText(line)}{line.rule_pattern ? ` · pela regra “${line.rule_pattern}”` : ""}</span></> : null}
                   </td>
                   <td className="no-print">
+                    {line.status === "pending" && (line.class_kind || line.class_note) ? (
+                      <span className="small statement-class">Classificada por {line.classified_name || "link"}: {classifiedText(line)}</span>
+                    ) : null}
                     {!caps.reconcile ? (
                       line.status === "pending" && !(line.suggestions ?? []).length ? <span className="small muted">Sem lançamento equivalente</span> : null
                     ) : line.status === "pending" ? (
@@ -359,6 +382,13 @@ export function TreasuryStatementPanel() {
           </table>
         </div>
       </section>
+      {sharing ? <ShareDialog month={month} shares={shares} onClose={() => setSharing(false)} onChanged={() => void load()} /> : null}
+      {launching ? (
+        <ClassifiedDialog
+          lines={launching} onClose={() => setLaunching(null)}
+          onDone={(text) => { setLaunching(null); setError(""); setMessage(text); void load(); }}
+        />
+      ) : null}
       {batch ? (
         <BatchDialog
           lines={batch.lines} skipped={batch.skipped} search={q} rules={rules} onClose={() => setBatch(null)}

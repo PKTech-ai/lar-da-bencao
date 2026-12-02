@@ -1023,6 +1023,110 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     );
   });
 
+  it("extrato bancário: link com senha para classificar — o administrativo escolhe a conta e a Tesouraria confere e lança", async () => {
+    const statement = await import("@/app/api/tesouraria/extrato/route");
+    const reconcile = await import("@/app/api/tesouraria/conciliacao/route");
+    const linkRoute = await import("@/app/api/tesouraria/extrato-link/route");
+    const share = await import("@/lib/treasury-share");
+    current.actor = await createActor("tesoureiro");
+    // Anos 1980–1999 (os outros testes do caixa usam 1920–1979, 2000s e 2010s).
+    const month = `19${80 + Math.floor(Math.random() * 20)}-${String(1 + Math.floor(Math.random() * 12)).padStart(2, "0")}`;
+    const [y, m] = [month.slice(0, 4), month.slice(5)];
+    const tag = randomUUID().slice(0, 6).toUpperCase();
+    const csv = ["Data;Histórico;Valor;Documento",
+      `03/${m}/${y};Pix - Enviado CEMIG ${tag};-150,00;S1${tag}`,
+      `04/${m}/${y};Pix - Recebido DOADOR ${tag};200,00;S2${tag}`,
+      `05/${m}/${y};Pix - Recebido KATIA ${tag};50,00;S3${tag}`,
+      `06/${m}/${y};Pix - Enviado OFICINA ${tag};-300,00;S4${tag}`].join("\n");
+    expect((await statement.POST(json("POST", { reference_month: month, filename: "extrato.csv", format: "CSV", content: csv }))).status).toBe(201);
+
+    // A Tesouraria gera o link: o endereço leva o token e a senha só aparece agora.
+    const created = await linkRoute.POST(json("POST", { action: "create", month, recipient: "Administrativo" }));
+    expect(created.status).toBe(200);
+    const { url, pin, id } = await created.json();
+    expect(url).toMatch(/^https:\/\/app\.example\.test\/classificar\/[A-Za-z0-9_-]{32}$/);
+    expect(pin).toMatch(/^\d{6}$/);
+    const token = url.split("/classificar/")[1];
+    expect(await share.sharePreview(token)).toEqual({ month, recipient: "Administrativo" });
+    expect(await share.sharePreview("x".repeat(32))).toBeNull();
+
+    // Sem a senha não entra; a senha errada diz quantas tentativas restam.
+    await expect(share.sessionShare(token, undefined)).rejects.toMatchObject({ status: 401 });
+    const wrong = pin === "000000" ? "111111" : "000000";
+    await expect(share.enterShare(token, { pin: wrong })).rejects.toMatchObject({ status: 400, message: "Senha errada. Restam 4 tentativas." });
+    const session = await share.enterShare(token, { pin });
+    await expect(share.sessionShare(token, `${session.value}x`)).rejects.toMatchObject({ status: 401 });
+    const opened = await share.sessionShare(token, session.value);
+    const data = await share.sharedLines(opened);
+    const ours = data.lines.filter((l: { document: string }) => l.document.endsWith(tag));
+    expect(ours).toHaveLength(4);
+    expect(data.accounts.map((a: { code: string }) => a.code)).not.toContain("1.01.01");
+    const linkLine = (doc: string) => ours.find((l: { document: string }) => l.document === `${doc}${tag}`) as { id: string };
+
+    // Lado errado, mensalidade numa saída e a conta da contribuição mensal são recusados.
+    await expect(share.classifyLine(opened, { line_id: linkLine("S1").id, kind: "account", account_code: "1.04.02" })).rejects.toMatchObject({ status: 400 });
+    await expect(share.classifyLine(opened, { line_id: linkLine("S1").id, kind: "contribution" })).rejects.toMatchObject({ status: 400 });
+    await expect(share.classifyLine(opened, { line_id: linkLine("S2").id, kind: "account", account_code: "1.01.01" })).rejects.toMatchObject({ status: 400 });
+    await share.classifyLine(opened, { line_id: linkLine("S1").id, kind: "account", account_code: "2.13.01", note: "conta de luz" });
+    await share.classifyLine(opened, { line_id: linkLine("S2").id, kind: "account", account_code: "1.04.02", note: "doação" });
+    await share.classifyLine(opened, { line_id: linkLine("S3").id, kind: "contribution", note: "mensalidade da Kátia" });
+    await share.classifyLine(opened, { line_id: linkLine("S4").id, kind: "", note: "não sei" });
+
+    // A Tesouraria vê a classificação; só as que têm conta são lançadas, com o centro de custo escolhido para cada conta.
+    const listed = await (await statement.GET(json("GET", undefined, `https://app.test/x?month=${month}`))).json();
+    const line = (doc: string) => listed.lines.find((l: { document: string }) => l.document === `${doc}${tag}`);
+    expect(line("S1")).toMatchObject({ status: "pending", class_kind: "account", class_account_code: "2.13.01", class_note: "conta de luz", classified_name: "Administrativo" });
+    expect(line("S3")).toMatchObject({ class_kind: "contribution", class_account_code: null, class_note: "mensalidade da Kátia" });
+    expect(line("S4")).toMatchObject({ class_kind: null, class_note: "não sei" });
+    expect(listed.shares.find((s: { id: string }) => s.id === id)).toMatchObject({ active: true, classified: 4, recipient: "Administrativo" });
+    const centers = { "2.13.01": "Institucional / Administração", "1.04.02": "Outros" };
+    expect((await reconcile.POST(json("POST", { action: "classified", line_ids: [line("S1").id, line("S3").id], centers }))).status).toBe(400);
+    expect((await reconcile.POST(json("POST", { action: "classified", line_ids: [line("S1").id], centers: {} }))).status).toBe(400);
+    const launched = await reconcile.POST(json("POST", { action: "classified", line_ids: [line("S1").id, line("S2").id], centers }));
+    expect(launched.status).toBe(200);
+    expect(await launched.json()).toMatchObject({ launched: 2, total_cents: 35000 });
+    const entries = await query(
+      `select e.account_code, e.description, e.cost_center, e.payment_method, e.fund_source, e.amount_cents::text, e.notes
+         from app.bank_statement_lines l join app.treasury_entries e on e.id = l.entry_id where l.id = any($1::uuid[]) order by e.entry_date`,
+      [[line("S1").id, line("S2").id]]
+    );
+    expect(entries.rows[0]).toMatchObject({
+      account_code: "2.13.01", description: `conta de luz — Pix - Enviado CEMIG ${tag}`, cost_center: "Institucional / Administração",
+      payment_method: "PIX", fund_source: "Banco", amount_cents: "15000"
+    });
+    expect(entries.rows[0].notes).toContain("Classificado por Administrativo");
+    expect(entries.rows[1]).toMatchObject({ account_code: "1.04.02", cost_center: "Outros", amount_cents: "20000" });
+
+    // Pelo link, a linha lançada some e não pode mais ser mudada.
+    const after = await share.sharedLines(opened);
+    expect(after.lines.filter((l: { document: string }) => l.document.endsWith(tag)).map((l: { document: string }) => l.document).sort()).toEqual([`S3${tag}`, `S4${tag}`]);
+    await expect(share.classifyLine(opened, { line_id: line("S1").id, kind: "", note: "" })).rejects.toMatchObject({ status: 409 });
+
+    // Cancelado, o link para de abrir na hora, mesmo com a sessão aberta.
+    expect((await linkRoute.POST(json("POST", { action: "revoke", id }))).status).toBe(200);
+    await expect(share.sessionShare(token, session.value)).rejects.toMatchObject({ status: 404 });
+    expect(await share.sharePreview(token)).toBeNull();
+
+    // Outro link: a sessão do primeiro não abre o segundo, e 5 senhas erradas cancelam o link.
+    const second = await (await linkRoute.POST(json("POST", { action: "create", month, recipient: "Teste" }))).json();
+    const token2 = second.url.split("/classificar/")[1];
+    await expect(share.sessionShare(token2, session.value)).rejects.toMatchObject({ status: 401 });
+    const wrong2 = second.pin === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 4; i++) await expect(share.enterShare(token2, { pin: wrong2 })).rejects.toMatchObject({ status: 400 });
+    await expect(share.enterShare(token2, { pin: wrong2 })).rejects.toMatchObject({ status: 403, code: "LINK_LOCKED" });
+    await expect(share.enterShare(token2, { pin: second.pin })).rejects.toMatchObject({ status: 404 });
+
+    const linkAudit = await query<{ action: string }>(
+      "select action from app.audit_events where entity_type = 'tesouraria-extrato-link' and entity_id = any($1::text[]) order by sequence", [[id, second.id]]
+    );
+    expect(linkAudit.rows.map((r) => r.action)).toEqual([
+      "Link de classificação do extrato criado", "Link de classificação do extrato cancelado",
+      "Link de classificação do extrato criado", "Link de classificação do extrato cancelado por senha errada"
+    ]);
+    const classified = await query("select 1 from app.audit_events where action = 'Linha do extrato classificada pelo link' and details like $1", [`%${tag}%`]);
+    expect(classified.rowCount).toBe(4);
+  });
+
   it("whatsapp: só entra na fila com consentimento e o envio é registrado", async () => {
     const queue = await import("@/app/api/whatsapp/route");
     const item = await import("@/app/api/whatsapp/[id]/route");

@@ -27,7 +27,7 @@ const SAMPLE_AMOUNT: Record<Direction, number> = { in: 1, out: -1 };
 const brDate = (iso: string) => iso.split("-").reverse().join("/");
 
 /** Já existe lançamento do banco com o mesmo valor, natureza certa e data próxima, ainda sem linha (é a sugestão da tela). */
-const HAS_SUGGESTION = `exists (
+export const HAS_SUGGESTION = `exists (
   select 1 from app.treasury_entries e join app.financial_accounts a on a.code = e.account_code
    where e.archived_at is null and e.fund_source = 'Banco' and abs(e.amount_cents) = abs(l.amount_cents)
      and a.nature = any(case when l.amount_cents > 0 then array['Receita','Transferência'] else array['Despesa','Transferência'] end)
@@ -37,7 +37,7 @@ const HAS_SUGGESTION = `exists (
 type RuleRow = { id: string; pattern: string; pattern_key: string; direction: Direction; account_code: string; cost_center: string; payment_method: string };
 
 /** Regra e lote criam lançamentos: só quem concilia o extrato e pode lançar. */
-async function requireLaunch(actor: Actor) {
+export async function requireLaunch(actor: Actor) {
   await requireTreasury(actor, "update", "extrato");
   if (!(await reconcileCapabilities(actor)).launch) throw new AuthorizationError();
 }

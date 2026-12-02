@@ -11,6 +11,9 @@ export type StatementLine = {
   entry_id: string | null; contribution_id: string | null; reason: string; filename: string; format: string;
   /** Início de histórico da regra que conciliou a linha (lote com "Lembrar" ou importação). */
   rule_pattern: string | null;
+  /** Classificação feita pelo link do extrato (o administrativo escolhe a conta; a Tesouraria lança). */
+  class_kind: "account" | "contribution" | null; class_account_code: string | null; class_account_name: string | null;
+  class_note: string; classified_name: string; classified_day: string | null;
   linked: { kind: "entry"; date: string; description: string; account: string } | { kind: "contribution"; worker: string; month: string } | null;
   suggestions: { id: string; entry_date: string; description: string; amount_cents: string; nature: string }[] | null;
 };
@@ -47,11 +50,16 @@ export function linkedText(line: StatementLine) {
     : `contribuição de ${line.linked.worker} (${monthLabel(line.linked.month)})`;
 }
 
-/** Abre na opção que mais provavelmente resolve: o lançamento que já existe, o Pix de um trabalhador ou lançar novo. */
-function firstTab(data: Candidates, description: string): Tab {
+/**
+ * Abre na opção que mais provavelmente resolve: o lançamento que já existe, o Pix de um trabalhador ou lançar novo
+ * (a classificação do link do extrato manda: mensalidade abre em Contribuição; conta abre em Lançar).
+ */
+function firstTab(data: Candidates, line: StatementLine): Tab {
   if (data.entries.length) return "existing";
+  if (line.class_kind === "contribution" && data.capabilities.contribution) return "contribution";
+  if (line.class_kind === "account" && data.capabilities.launch) return "new";
   if (data.capabilities.contribution) {
-    const tokens = nameTokens(description);
+    const tokens = nameTokens(line.description);
     if (data.contributions.workers.some((w) => nameScore(tokens, w.full_name) >= 2)) return "contribution";
   }
   return data.capabilities.launch ? "new" : "existing";
@@ -85,11 +93,11 @@ export function LinkLineDialog({ line, onClose, onDone }: { line: StatementLine;
         if (!alive) return;
         setError("");
         setData(result);
-        setTab((current) => current ?? firstTab(result, line.description));
+        setTab((current) => current ?? firstTab(result, line));
       })
       .catch((e: Error) => { if (alive) setError(e.message); });
     return () => { alive = false; };
-  }, [line.id, line.description, month]);
+  }, [line, month]);
 
   const send: Send = (body, message) => {
     setBusy(true); setError("");
@@ -113,6 +121,12 @@ export function LinkLineDialog({ line, onClose, onDone }: { line: StatementLine;
           <span className="small muted">{brDate(line.line_date)} · {incoming ? "entrada" : "saída"}{line.document ? ` · doc. ${line.document}` : ""}</span>
           <b>{formatMoney(Math.abs(amount))}</b>
           <span>{line.description}</span>
+          {line.class_kind || line.class_note ? (
+            <span className="small">
+              Classificada por {line.classified_name || "link"}: {line.class_kind === "contribution" ? "mensalidade de trabalhador"
+                : line.class_kind === "account" ? `${line.class_account_code} — ${line.class_account_name ?? ""}` : "sem conta"}{line.class_note ? ` · “${line.class_note}”` : ""}
+            </span>
+          ) : null}
         </div>
         {error ? <div className="error" role="alert">{error}</div> : null}
         {!data ? (error ? null : <p className="small muted" role="status">Procurando lançamentos…</p>) : (
@@ -183,7 +197,9 @@ function NewEntryForm({ line, accounts, busy, send }: { line: StatementLine; acc
     for (const account of accounts) map.set(account.account_group, [...(map.get(account.account_group) ?? []), account]);
     return [...map.entries()];
   }, [accounts]);
-  const guessed = guessAccount(line.description, amount);
+  // A conta escolhida pelo link do extrato vem primeiro; senão, a tarifa bancária adivinhada.
+  const classified = line.class_kind === "account" && accounts.some((a) => a.code === line.class_account_code) ? line.class_account_code ?? "" : "";
+  const guessed = classified || guessAccount(line.description, amount);
   const hasGuess = accounts.some((a) => a.code === guessed);
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -209,9 +225,9 @@ function NewEntryForm({ line, accounts, busy, send }: { line: StatementLine; acc
             ))}
           </select>
         </label>
-        <label style={{ gridColumn: "1 / -1" }}>Descrição *<input name="description" required maxLength={250} defaultValue={line.description.slice(0, 250)} /></label>
+        <label style={{ gridColumn: "1 / -1" }}>Descrição *<input name="description" required maxLength={250} defaultValue={(line.class_note ? `${line.class_note} — ${line.description}` : line.description).slice(0, 250)} /></label>
         <label>Centro de custo *
-          <select name="cost_center" required defaultValue={hasGuess ? "Institucional / Administração" : ""}>
+          <select name="cost_center" required defaultValue={hasGuess && !classified ? "Institucional / Administração" : ""}>
             <option value="">Selecione</option>
             {COST_CENTERS.map((c) => <option key={c}>{c}</option>)}
           </select>

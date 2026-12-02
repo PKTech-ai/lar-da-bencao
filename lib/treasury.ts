@@ -451,6 +451,8 @@ export async function statementLines(month: string) {
   const lines = await query(
     `select l.id, to_char(l.line_date,'YYYY-MM-DD') as line_date, l.description, l.amount_cents::text, l.document, l.status, l.entry_id,
             l.contribution_id, l.reason, s.filename, s.format, rr.pattern as rule_pattern,
+            l.class_kind, l.class_account_code, ca.name as class_account_name, l.class_note, l.classified_name,
+            to_char(l.classified_at at time zone 'America/Manaus', 'YYYY-MM-DD') as classified_day,
             case when le.id is not null then jsonb_build_object('kind', 'entry', 'date', to_char(le.entry_date,'YYYY-MM-DD'), 'description', le.description,
                                                                 'account', la.code || ' — ' || la.name)
                  when lc.id is not null then jsonb_build_object('kind', 'contribution', 'worker', lw.full_name, 'month', lc.reference_month)
@@ -470,6 +472,7 @@ export async function statementLines(month: string) {
        left join app.treasury_contributions lc on lc.id = l.contribution_id
        left join app.workers lw on lw.id = lc.worker_id
        left join app.bank_statement_rules rr on rr.id = l.rule_id
+       left join app.financial_accounts ca on ca.code = l.class_account_code
       where s.reference_month = $1 order by l.line_date, l.id`,
     [month]
   );

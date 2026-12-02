@@ -1,0 +1,32 @@
+/* Página do link para classificar o extrato (aberta no computador ou no celular). */
+.classify-public { place-items: start center; }
+.classify-public .auth-card { width: min(1000px, 100%); display: grid; gap: 14px; }
+.classify-public h1 { margin: 6px 0 0; font-size: 22px; line-height: 1.25; color: var(--blue-900); }
+.classify-body, .classify-pin { display: grid; gap: 14px; }
+.classify-body > p, .classify-pin > p { margin: 0; line-height: 1.55; }
+.classify-pin { max-width: 360px; }
+.classify-pin input { font-size: 22px; letter-spacing: .3em; text-align: center; }
+.classify-progress { display: grid; gap: 6px; }
+.classify-progress progress { width: 100%; height: 10px; accent-color: var(--success); }
+.classify-filters { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px; }
+.classify-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.classify-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 14px; align-items: start;
+  border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; background: var(--surface); }
+.classify-line.is-done { background: var(--surface-sunken, var(--surface)); }
+.classify-info { display: grid; gap: 4px; min-width: 0; }
+.classify-info b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.classify-in { color: var(--success); }
+.classify-out { color: var(--blue-900); }
+.classify-desc { overflow-wrap: anywhere; line-height: 1.4; }
+.classify-fields { display: grid; gap: 8px; min-width: 0; }
+.classify-fields label, .classify-filters label { display: grid; gap: 4px; font-weight: 700; font-size: 14px; }
+.classify-fields select, .classify-fields input { width: 100%; min-width: 0; font-weight: 400; }
+.classify-status { min-height: 18px; color: var(--success); }
+.classify-status.is-error { color: var(--danger, #b42318); }
+@media (max-width: 720px) {
+  .classify-public { padding: 0; }
+  .classify-public .auth-card { border-radius: 0; border: 0; min-height: 100vh; }
+  .classify-filters { grid-template-columns: 1fr 1fr; }
+  .classify-filters label:first-child { grid-column: 1 / -1; }
+  .classify-line { grid-template-columns: 1fr; gap: 10px; }
+}

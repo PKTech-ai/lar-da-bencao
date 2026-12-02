@@ -4,6 +4,7 @@ import { errorResponse } from "@/lib/errors";
 import { hasModule } from "@/lib/permissions";
 import { deleteStatement, importStatement, monthSchema, reconcileCapabilities, requireTreasury, statementLines } from "@/lib/treasury";
 import { applyStatementRules, listRules } from "@/lib/treasury-rules";
+import { listShares } from "@/lib/treasury-share";
 
 const monthOf = (request: Request) => monthSchema.parse(new URL(request.url).searchParams.get("month") ?? new Date().toISOString().slice(0, 7));
 
@@ -11,10 +12,13 @@ export async function GET(request: Request) {
   try {
     const actor = await requireActor();
     await requireTreasury(actor, "read", "extrato");
+    const month = monthOf(request);
     const [lines, canDelete, reconcile, rules] = await Promise.all([
-      statementLines(monthOf(request)), hasModule(actor, "tesouraria", "extrato", "delete"), reconcileCapabilities(actor), listRules()
+      statementLines(month), hasModule(actor, "tesouraria", "extrato", "delete"), reconcileCapabilities(actor), listRules()
     ]);
-    return Response.json({ lines, rules, capabilities: { delete: canDelete, ...reconcile } }, { headers: { "Cache-Control": "private, no-store" } });
+    // Links para classificar: só quem concilia vê (e gera).
+    const shares = reconcile.reconcile ? await listShares(month) : [];
+    return Response.json({ lines, rules, shares, capabilities: { delete: canDelete, ...reconcile } }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return errorResponse(error);
   }
