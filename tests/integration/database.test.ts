@@ -1023,7 +1023,7 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     );
   });
 
-  it("extrato bancário: link com senha para classificar — o administrativo escolhe a conta e a Tesouraria confere e lança", async () => {
+  it("extrato bancário: link sem senha para classificar — o administrativo escolhe a conta e a Tesouraria confere e lança", async () => {
     const statement = await import("@/app/api/tesouraria/extrato/route");
     const reconcile = await import("@/app/api/tesouraria/conciliacao/route");
     const linkRoute = await import("@/app/api/tesouraria/extrato-link/route");
@@ -1040,23 +1040,20 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
       `06/${m}/${y};Pix - Enviado OFICINA ${tag};-300,00;S4${tag}`].join("\n");
     expect((await statement.POST(json("POST", { reference_month: month, filename: "extrato.csv", format: "CSV", content: csv }))).status).toBe(201);
 
-    // A Tesouraria gera o link: o endereço leva o token e a senha só aparece agora.
+    // A Tesouraria gera o link: o endereço leva o token, que só aparece agora; não há senha.
     const created = await linkRoute.POST(json("POST", { action: "create", month, recipient: "Administrativo" }));
     expect(created.status).toBe(200);
-    const { url, pin, id } = await created.json();
+    const createdBody = await created.json();
+    const { url, id } = createdBody;
     expect(url).toMatch(/^https:\/\/app\.example\.test\/classificar\/[A-Za-z0-9_-]{32}$/);
-    expect(pin).toMatch(/^\d{6}$/);
+    expect(createdBody).not.toHaveProperty("pin");
     const token = url.split("/classificar/")[1];
     expect(await share.sharePreview(token)).toEqual({ month, recipient: "Administrativo" });
     expect(await share.sharePreview("x".repeat(32))).toBeNull();
 
-    // Sem a senha não entra; a senha errada diz quantas tentativas restam.
-    await expect(share.sessionShare(token, undefined)).rejects.toMatchObject({ status: 401 });
-    const wrong = pin === "000000" ? "111111" : "000000";
-    await expect(share.enterShare(token, { pin: wrong })).rejects.toMatchObject({ status: 400, message: "Senha errada. Restam 4 tentativas." });
-    const session = await share.enterShare(token, { pin });
-    await expect(share.sessionShare(token, `${session.value}x`)).rejects.toMatchObject({ status: 401 });
-    const opened = await share.sessionShare(token, session.value);
+    // Quem tem o link entra direto; um token que não existe não abre.
+    await expect(share.openShare("x".repeat(32))).rejects.toMatchObject({ status: 404 });
+    const opened = await share.openShare(token);
     const data = await share.sharedLines(opened);
     const ours = data.lines.filter((l: { document: string }) => l.document.endsWith(tag));
     expect(ours).toHaveLength(4);
@@ -1102,26 +1099,22 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     expect(after.lines.filter((l: { document: string }) => l.document.endsWith(tag)).map((l: { document: string }) => l.document).sort()).toEqual([`S3${tag}`, `S4${tag}`]);
     await expect(share.classifyLine(opened, { line_id: line("S1").id, kind: "", note: "" })).rejects.toMatchObject({ status: 409 });
 
-    // Cancelado, o link para de abrir na hora, mesmo com a sessão aberta.
+    // Cancelado, o link para de abrir na hora e não classifica mais nada.
     expect((await linkRoute.POST(json("POST", { action: "revoke", id }))).status).toBe(200);
-    await expect(share.sessionShare(token, session.value)).rejects.toMatchObject({ status: 404 });
+    await expect(share.openShare(token)).rejects.toMatchObject({ status: 404 });
     expect(await share.sharePreview(token)).toBeNull();
 
-    // Outro link: a sessão do primeiro não abre o segundo, e 5 senhas erradas cancelam o link.
+    // Outro link do mesmo mês abre sozinho, com o seu próprio token.
     const second = await (await linkRoute.POST(json("POST", { action: "create", month, recipient: "Teste" }))).json();
     const token2 = second.url.split("/classificar/")[1];
-    await expect(share.sessionShare(token2, session.value)).rejects.toMatchObject({ status: 401 });
-    const wrong2 = second.pin === "000000" ? "111111" : "000000";
-    for (let i = 0; i < 4; i++) await expect(share.enterShare(token2, { pin: wrong2 })).rejects.toMatchObject({ status: 400 });
-    await expect(share.enterShare(token2, { pin: wrong2 })).rejects.toMatchObject({ status: 403, code: "LINK_LOCKED" });
-    await expect(share.enterShare(token2, { pin: second.pin })).rejects.toMatchObject({ status: 404 });
+    expect(token2).not.toBe(token);
+    expect((await share.openShare(token2)).recipient).toBe("Teste");
 
     const linkAudit = await query<{ action: string }>(
       "select action from app.audit_events where entity_type = 'tesouraria-extrato-link' and entity_id = any($1::text[]) order by sequence", [[id, second.id]]
     );
     expect(linkAudit.rows.map((r) => r.action)).toEqual([
-      "Link de classificação do extrato criado", "Link de classificação do extrato cancelado",
-      "Link de classificação do extrato criado", "Link de classificação do extrato cancelado por senha errada"
+      "Link de classificação do extrato criado", "Link de classificação do extrato cancelado", "Link de classificação do extrato criado"
     ]);
     const classified = await query("select 1 from app.audit_events where action = 'Linha do extrato classificada pelo link' and details like $1", [`%${tag}%`]);
     expect(classified.rowCount).toBe(4);

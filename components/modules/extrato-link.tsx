@@ -7,7 +7,7 @@ import { COST_CENTERS } from "@/lib/resources/defs/tesouraria";
 import { brDate, formatMoney } from "@/lib/resources/types";
 
 /**
- * Link para classificar o extrato (lib/treasury-share.ts): a Tesouraria gera o link do mês com senha, manda ao
+ * Link para classificar o extrato (lib/treasury-share.ts): a Tesouraria gera o link do mês (sem senha), manda ao
  * administrativo, que escolhe a conta de cada linha a conciliar; aqui a Tesouraria confere e lança as classificadas.
  */
 
@@ -15,7 +15,7 @@ export type StatementShare = {
   id: string; recipient: string; expires_at: string; revoked_at: string | null; revoke_reason: string; created_at: string;
   active: boolean; classified: number;
 };
-type Created = { id: string; url: string; pin: string; expires_at: string };
+type Created = { id: string; url: string; expires_at: string };
 
 const monthLabel = (month: string) => month.split("-").reverse().join("/");
 const dateTime = (iso: string) => new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Manaus" }).format(new Date(iso));
@@ -89,7 +89,7 @@ export function ShareDialog({ month, shares, onClose, onChanged }: {
   }
 
   const linkMessage = created
-    ? `Olá! Este é o link para classificar o extrato de ${monthLabel(month)} do Lar da Bênção: ${created.url}\nPara cada movimento, escolha a conta do plano de contas e escreva o que é. A senha vai em outra mensagem.`
+    ? `Olá! Este é o link para classificar o extrato de ${monthLabel(month)} do Lar da Bênção: ${created.url}\nPara cada movimento, escolha a conta do plano de contas e escreva o que é.`
     : "";
 
   return (
@@ -97,7 +97,7 @@ export function ShareDialog({ month, shares, onClose, onChanged }: {
       <p className="small muted">
         Quem receber o link (por exemplo, o administrativo) vê só as linhas a conciliar deste mês que ainda não têm lançamento
         e escolhe a conta de cada uma. Nada é lançado: as linhas aparecem aqui como “Classificada” e você confere e lança.
-        O link vale 7 dias e pede a senha de 6 números; 5 senhas erradas cancelam o link.
+        O link abre direto, sem senha: mande só para quem vai classificar. Vale 7 dias e você pode cancelar quando quiser.
       </p>
       {error ? <div className="error" role="alert">{error}</div> : null}
       {created ? (
@@ -107,15 +107,7 @@ export function ShareDialog({ month, shares, onClose, onChanged }: {
             <CopyButton text={created.url} label="Copiar link" />
             <a className="button primary" href={`https://wa.me/?text=${encodeURIComponent(linkMessage)}`} target="_blank" rel="noopener noreferrer">Mandar o link no WhatsApp</a>
           </div>
-          <div className="statement-share-pin">
-            <span className="small muted">Senha</span>
-            <b>{created.pin}</b>
-          </div>
-          <div className="row-actions">
-            <CopyButton text={created.pin} label="Copiar senha" />
-            <a className="button" href={`https://wa.me/?text=${encodeURIComponent(`Senha do link do extrato: ${created.pin}`)}`} target="_blank" rel="noopener noreferrer">Mandar a senha no WhatsApp</a>
-          </div>
-          <p className="notice">Anote ou mande a senha agora: ela não aparece de novo. Mande a senha numa mensagem separada do link. Vale até {dateTime(created.expires_at)}.</p>
+          <p className="notice">Copie ou mande o link agora: ele não aparece de novo. Vale até {dateTime(created.expires_at)}.</p>
         </div>
       ) : (
         <form className="form-stack" onSubmit={create}>

@@ -1216,8 +1216,6 @@ a.pn-kpi:hover { border-color: var(--border-soft); background: var(--surface-hov
 /* Link para classificar o extrato */
 .statement-class { display: block; margin-bottom: 6px; padding: 6px 8px; border-radius: 10px; background: var(--surface-sunken); overflow-wrap: anywhere; }
 .statement-share-created { display: grid; gap: 10px; }
-.statement-share-pin { display: grid; gap: 2px; padding: 10px 12px; border-radius: 12px; background: var(--surface-sunken); }
-.statement-share-pin b { font-size: 30px; letter-spacing: .25em; font-variant-numeric: tabular-nums; }
 .form-stack > .statement-class-group { display: grid; gap: 8px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; }
 .form-stack > .statement-class-group > legend { padding: 0 4px; font-weight: 700; font-size: 14px; margin: 0; }
 .statement-batch-list em { color: var(--muted); }

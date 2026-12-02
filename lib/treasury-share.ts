@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import type { Actor } from "@/lib/auth";
@@ -7,7 +7,7 @@ import { query, transaction } from "@/lib/db";
 import { serverEnv } from "@/lib/env";
 import { AppError } from "@/lib/errors";
 import { CONTRIBUTION_ACCOUNT, guessPaymentMethod } from "@/lib/extrato-conciliacao";
-import { hashPin, sha256hex, verifyPin } from "@/lib/ingressos/acesso";
+import { sha256hex } from "@/lib/ingressos/acesso";
 import { COST_CENTERS } from "@/lib/resources/defs/tesouraria";
 import {
   assertPostingAccount, auditLine, launchForLine, LINE_COLUMNS, monthSchema, naturesFor, requireTreasury, wrongSideMessage, type LineRow
@@ -16,21 +16,18 @@ import { HAS_SUGGESTION, requireLaunch } from "@/lib/treasury-rules";
 
 /**
  * Link para classificar o extrato do mês, para quem sabe o que é cada movimento (ex.: o administrativo), sem login:
- * link com token + senha de 6 números (vale 7 dias, pode ser cancelado; 5 senhas erradas cancelam o link).
+ * quem tem o link entra direto, sem senha (o token é longo e aleatório; vale 7 dias e pode ser cancelado).
  * Pelo link aparecem só as linhas a conciliar sem lançamento igual, e a pessoa escolhe a conta do plano de contas
  * (ou "mensalidade de trabalhador") com uma observação. Nada é lançado: a Tesouraria confere e lança.
  */
 
 export const SHARE_DAYS = 7;
-export const SHARE_ATTEMPTS = 5;
-export const SHARE_COOKIE = "lar_ext_ses";
-const SESSION_HOURS = 12;
 const MODULE = "Tesouraria";
 const SECTION = "Extrato e Conciliação";
 const NOT_FOUND = "Link não encontrado, vencido ou cancelado. Peça um link novo à Tesouraria.";
 const brDate = (iso: string) => iso.split("-").reverse().join("/");
 
-type ShareRow = { id: string; reference_month: string; recipient: string; expires_at: Date; pin_hash: string };
+type ShareRow = { id: string; reference_month: string; recipient: string; expires_at: Date };
 type SharedLine = {
   id: string; line_date: string; description: string; amount_cents: string; document: string;
   class_kind: "account" | "contribution" | null; class_account_code: string | null; class_note: string;
@@ -44,25 +41,24 @@ const createSchema = z.object({
   recipient: z.string().trim().min(2, "Escreva o nome de quem vai classificar.").max(80, "O nome pode ter até 80 letras.")
 });
 
-/** Gera o link do mês. A senha só aparece agora (o banco guarda só o resumo dela). */
+/** Gera o link do mês. O banco guarda só o resumo do token; o link completo só aparece agora. */
 export async function createShare(actor: Actor, body: unknown) {
   const input = createSchema.parse(body);
   await requireTreasury(actor, "update", "extrato");
   const token = randomBytes(24).toString("base64url");
-  const pin = String(randomInt(0, 1_000_000)).padStart(6, "0");
-  const pinHash = await hashPin(pin);
   return transaction(async (client) => {
+    // pin_hash fica vazio: o link não pede mais senha (a coluna continua, sem uso).
     const created = await client.query<{ id: string; expires_at: Date }>(
       `insert into app.bank_statement_shares (reference_month, recipient, token_hash, pin_hash, expires_at, created_by)
-       values ($1, $2, $3, $4, now() + make_interval(days => $5), $6) returning id, expires_at`,
-      [input.month, input.recipient, sha256hex(token), pinHash, SHARE_DAYS, actor.id]
+       values ($1, $2, $3, '', now() + make_interval(days => $4), $5) returning id, expires_at`,
+      [input.month, input.recipient, sha256hex(token), SHARE_DAYS, actor.id]
     );
     const { id, expires_at } = created.rows[0];
     await appendAudit(actor, {
       category: "Inclusão", action: "Link de classificação do extrato criado", module: MODULE, section: SECTION,
       entityType: "tesouraria-extrato-link", entityId: id, details: `${input.month} · para ${input.recipient} · vale ${SHARE_DAYS} dias`
     }, client);
-    return { id, url: new URL(`/classificar/${token}`, serverEnv().APP_URL).toString(), pin, expires_at };
+    return { id, url: new URL(`/classificar/${token}`, serverEnv().APP_URL).toString(), expires_at };
   });
 }
 
@@ -95,11 +91,11 @@ export async function revokeShare(actor: Actor, id: string) {
   });
 }
 
-// ---------- Pelo link: senha, sessão e classificação ----------
+// ---------- Pelo link: abrir e classificar ----------
 
 async function activeShare(token: string, client?: Pick<PoolClient, "query">) {
   if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return null;
-  const sql = `select id, reference_month, recipient, expires_at, pin_hash from app.bank_statement_shares
+  const sql = `select id, reference_month, recipient, expires_at from app.bank_statement_shares
                 where token_hash = $1 and revoked_at is null and expires_at > now()`;
   const result = client ? await client.query<ShareRow>(sql, [sha256hex(token)]) : await query<ShareRow>(sql, [sha256hex(token)]);
   return result.rows[0] ?? null;
@@ -111,54 +107,10 @@ export async function sharePreview(token: string) {
   return share ? { month: share.reference_month, recipient: share.recipient } : null;
 }
 
-const sign = (value: string) => createHmac("sha256", `lar-extrato-link:${serverEnv().CRON_SECRET}`).update(value).digest("base64url");
-
-function sessionFor(share: ShareRow) {
-  const exp = Math.min(Date.now() + SESSION_HOURS * 3600_000, new Date(share.expires_at).getTime());
-  const value = `${share.id}.${exp}`;
-  return { value: `${value}.${sign(value)}`, maxAge: Math.max(60, Math.floor((exp - Date.now()) / 1000)) };
-}
-
-function sessionShareId(cookie: string | undefined) {
-  const [id, exp, signature] = (cookie ?? "").split(".");
-  if (!id || !exp || !signature || Number(exp) < Date.now()) return null;
-  const expected = Buffer.from(sign(`${id}.${exp}`));
-  const given = Buffer.from(signature);
-  return expected.length === given.length && timingSafeEqual(expected, given) ? id : null;
-}
-
-/** Confere a senha; a 5ª errada cancela o link. Devolve o valor do cookie da sessão (12 horas, no máximo até o link vencer). */
-export async function enterShare(token: string, body: unknown) {
-  const { pin } = z.object({ pin: z.string().trim().regex(/^\d{6}$/, "A senha tem 6 números.") }).parse(body);
+/** O link vale (não venceu nem foi cancelado); senão, 404. Quem tem o link entra direto. */
+export async function openShare(token: string) {
   const share = await activeShare(token);
   if (!share) throw new AppError(NOT_FOUND, 404, "NOT_FOUND");
-  if (!(await verifyPin(pin, share.pin_hash))) {
-    const updated = await query<{ failed_attempts: number }>(
-      `update app.bank_statement_shares set failed_attempts = failed_attempts + 1,
-              revoked_at = case when failed_attempts + 1 >= $2 then now() else revoked_at end,
-              revoke_reason = case when failed_attempts + 1 >= $2 then 'senha errada ${SHARE_ATTEMPTS} vezes' else revoke_reason end
-        where id = $1 returning failed_attempts`,
-      [share.id, SHARE_ATTEMPTS]
-    );
-    const left = SHARE_ATTEMPTS - updated.rows[0].failed_attempts;
-    if (left <= 0) {
-      await appendAudit(null, {
-        category: "Edição", action: "Link de classificação do extrato cancelado por senha errada", module: MODULE, section: SECTION,
-        entityType: "tesouraria-extrato-link", entityId: share.id, details: `${share.reference_month} · para ${share.recipient}`
-      });
-      throw new AppError(`Senha errada ${SHARE_ATTEMPTS} vezes: o link foi cancelado. Peça um link novo à Tesouraria.`, 403, "LINK_LOCKED");
-    }
-    throw new AppError(`Senha errada. ${left === 1 ? "Resta 1 tentativa" : `Restam ${left} tentativas`}.`, 400, "WRONG_PIN");
-  }
-  await query("update app.bank_statement_shares set failed_attempts = 0 where id = $1", [share.id]);
-  return sessionFor(share);
-}
-
-/** O link vale e a sessão é dele; senão, pede a senha (401) ou diz que o link não vale (404). */
-export async function sessionShare(token: string, cookie: string | undefined) {
-  const share = await activeShare(token);
-  if (!share) throw new AppError(NOT_FOUND, 404, "NOT_FOUND");
-  if (sessionShareId(cookie) !== share.id) throw new AppError("Digite a senha para entrar.", 401, "PIN_REQUIRED");
   return share;
 }
 

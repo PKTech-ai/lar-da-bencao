@@ -11,7 +11,7 @@ export const metadata: Metadata = { title: "Classificar o extrato — Lar da Bê
 
 const MONTHS = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
 
-/** Página do link que a Tesouraria manda para classificar o extrato do mês (senha de 6 números; sem login). */
+/** Página do link que a Tesouraria manda para classificar o extrato do mês (sem login e sem senha). */
 export default async function ClassificarPage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = await params;
   const share = (await isFlagEnabled(TREASURY_FLAG)) ? await sharePreview(token) : null;

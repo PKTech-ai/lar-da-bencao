@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { brDate, formatMoney } from "@/lib/resources/types";
 
 type Line = {
@@ -9,7 +9,7 @@ type Line = {
 };
 type Account = { code: string; name: string; nature: string; account_group: string };
 type Data = { month: string; recipient: string; lines: Line[]; accounts: Account[] };
-type Phase = "loading" | "pin" | "ready" | "gone";
+type Phase = "loading" | "ready" | "gone";
 type Save = { state: "saving" | "saved" | "error"; message?: string };
 
 const CONTRIBUTION = "contribution";
@@ -28,13 +28,12 @@ async function call<T>(url: string, init?: RequestInit) {
   return body as T;
 }
 
-/** Senha e lista das linhas a conciliar do mês: a pessoa do link escolhe a conta de cada uma; a Tesouraria confere e lança. */
+/** Lista das linhas a conciliar do mês (sem senha): a pessoa do link escolhe a conta de cada uma; a Tesouraria confere e lança. */
 export function ClassificarExtrato({ token, recipient }: { token: string; recipient: string }) {
   const url = `/api/public/extrato/${token}`;
   const [phase, setPhase] = useState<Phase>("loading");
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const [saves, setSaves] = useState<Record<string, Save>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [q, setQ] = useState("");
@@ -43,28 +42,14 @@ export function ClassificarExtrato({ token, recipient }: { token: string; recipi
 
   const handleFailure = useCallback((caught: unknown) => {
     const status = (caught as { status?: number }).status;
-    if (status === 401) { setPhase("pin"); setError("Digite a senha de novo para continuar."); return true; }
     if (status === 404 || status === 403) { setPhase("gone"); setError((caught as Error).message); return true; }
     return false;
   }, []);
 
   const load = useCallback(() => call<Data>(url)
     .then((body) => { setData(body); setPhase("ready"); setError(""); })
-    .catch((caught) => {
-      if ((caught as { status?: number }).status === 401) { setPhase("pin"); return; }
-      if (!handleFailure(caught)) setError((caught as Error).message);
-    }), [url, handleFailure]);
+    .catch((caught) => { if (!handleFailure(caught)) setError((caught as Error).message); }), [url, handleFailure]);
   useEffect(() => { void load(); }, [load]);
-
-  function enter(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const pin = String(new FormData(event.currentTarget).get("pin") ?? "").replace(/\D/g, "");
-    setBusy(true); setError("");
-    void call(url, { method: "POST", body: JSON.stringify({ action: "enter", pin }) })
-      .then(() => load())
-      .catch((caught) => { if (!handleFailure(caught)) setError((caught as Error).message); })
-      .finally(() => setBusy(false));
-  }
 
   function save(line: Line, value: string, note: string) {
     const body = {
@@ -112,21 +97,8 @@ export function ClassificarExtrato({ token, recipient }: { token: string; recipi
   }, [lines, q, kind, show, saves]);
   const done = lines.filter(isDone).length;
 
-  if (phase === "loading") return <p className="small muted" role="status">Abrindo…</p>;
+  if (phase === "loading") return error ? <div className="error" role="alert">{error}</div> : <p className="small muted" role="status">Abrindo…</p>;
   if (phase === "gone") return <div className="notice" role="alert">{error || "Link não encontrado. Peça um link novo à Tesouraria."}</div>;
-  if (phase === "pin") {
-    return (
-      <form className="classify-pin" onSubmit={enter}>
-        <p>Olá, {recipient}. Digite a senha de 6 números que a Tesouraria mandou junto com o link.</p>
-        {error ? <div className="error" role="alert">{error}</div> : null}
-        <label>Senha
-          <input name="pin" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} minLength={6} required autoFocus placeholder="000000" />
-        </label>
-        <button type="submit" className="button primary" disabled={busy}>Entrar</button>
-      </form>
-    );
-  }
-
   return (
     <div className="classify-body">
       <p>

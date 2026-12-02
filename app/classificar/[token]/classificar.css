@@ -2,10 +2,8 @@
 .classify-public { place-items: start center; }
 .classify-public .auth-card { width: min(1000px, 100%); display: grid; gap: 14px; }
 .classify-public h1 { margin: 6px 0 0; font-size: 22px; line-height: 1.25; color: var(--blue-900); }
-.classify-body, .classify-pin { display: grid; gap: 14px; }
-.classify-body > p, .classify-pin > p { margin: 0; line-height: 1.55; }
-.classify-pin { max-width: 360px; }
-.classify-pin input { font-size: 22px; letter-spacing: .3em; text-align: center; }
+.classify-body { display: grid; gap: 14px; }
+.classify-body > p { margin: 0; line-height: 1.55; }
 .classify-progress { display: grid; gap: 6px; }
 .classify-progress progress { width: 100%; height: 10px; accent-color: var(--success); }
 .classify-filters { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px; }
