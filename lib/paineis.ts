@@ -1,5 +1,6 @@
 import type { Actor } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { OUTSIDE_TOTAL_ROW_IDS } from "@/lib/doutrina-attendance";
 import { loadPsychOutside, loadRecess, loadScale, loadScaleOptions, reviewScale } from "@/lib/doutrina-data";
 import { parseSlotKey, recessSet, scaleStatusLabel } from "@/lib/doutrina-scale";
 import { isFlagEnabled } from "@/lib/feature-flags";
@@ -170,11 +171,11 @@ export async function painelDoutrina(): Promise<Painel> {
     query<{ workers: number; pending: number; public: number }>(
       `select (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'active') as workers,
               (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'pending') as pending,
-              (select coalesce(sum(value), 0)::int from app.attendance_counts where department_key = 'doutrina' and to_char(sheet_date, 'YYYY-MM') = $1) as public`, [ym]),
+              (select coalesce(sum(value), 0)::int from app.attendance_counts where department_key = 'doutrina' and to_char(sheet_date, 'YYYY-MM') = $1 and row_id <> all($2::text[])) as public`, [ym, OUTSIDE_TOTAL_ROW_IDS]),
     query<{ month: string; total: number }>(
       `with m as (${MONTHS_SQL(6)})
-       select m.month, (select coalesce(sum(value), 0)::int from app.attendance_counts a where a.department_key = 'doutrina' and to_char(a.sheet_date, 'YYYY-MM') = m.month) as total
-         from m order by m.month`),
+       select m.month, (select coalesce(sum(value), 0)::int from app.attendance_counts a where a.department_key = 'doutrina' and to_char(a.sheet_date, 'YYYY-MM') = m.month and a.row_id <> all($1::text[])) as total
+         from m order by m.month`, [OUTSIDE_TOTAL_ROW_IDS]),
     loadScale(ym),
     loadScaleOptions(),
     loadPsychOutside(ym),

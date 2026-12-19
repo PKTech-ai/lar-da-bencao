@@ -141,7 +141,7 @@ export function DoctrineAttendanceClient() {
 
   const cell = (key: string) => draft.get(key) ?? savedText(saved, key);
   const dayTotal = useCallback((date: string, dow: number) => ATTENDANCE_CONFIG[dow].rows.reduce((sum, row) => {
-    if (!("id" in row)) return sum;
+    if (!("id" in row) || row.outsideTotal) return sum;
     const key = `${date}|${row.id}`;
     return sum + (Number(draft.get(key) ?? savedText(saved, key)) || 0);
   }, 0), [draft, saved]);
@@ -181,7 +181,7 @@ export function DoctrineAttendanceClient() {
                 <thead><tr><th>Atividade / classificação</th>{dates.map((d) => <th key={d} data-day={d}>{br(d)}</th>)}</tr></thead>
                 <tbody>
                   {config.rows.map((row) => "section" in row ? (
-                    <tr key={row.section}><td colSpan={dates.length + 1}><strong>{row.section}</strong></td></tr>
+                    <tr key={row.section}><td colSpan={dates.length + 1}><strong>{row.section}</strong>{row.note ? <span className="small muted"> · {row.note}</span> : null}</td></tr>
                   ) : (
                     <tr key={row.id}>
                       <td>{row.label}</td>
@@ -205,7 +205,7 @@ export function DoctrineAttendanceClient() {
           )}</AttendanceDay>
         );
       })}
-      <p className="small muted">Os números são salvos sozinhos logo depois de digitados, e cada salvamento fica no Dedo-duro. O total do dia é a soma das participações nas atividades. Uma pessoa em mais de uma atividade pode aparecer mais de uma vez na soma.</p>
+      <p className="small muted">Os números são salvos sozinhos logo depois de digitados, e cada salvamento fica no Dedo-duro. O total do dia é a soma das participações nas atividades; a Recepção / Atendimento de quarta-feira não entra na soma. Uma pessoa em mais de uma atividade pode aparecer mais de uma vez na soma.</p>
     </div>
   );
 }

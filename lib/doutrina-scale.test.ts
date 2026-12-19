@@ -379,6 +379,22 @@ describe("frequência da Doutrina", () => {
     ]);
     expect(stats).toMatchObject({ encounters: 2, total: 55, average: 28, max: { date: "2026-09-04", total: 40 } });
   });
+
+  it("a Recepção / Atendimento de quarta fica fora do total do dia e do mês (a Recepção de sexta continua somando)", () => {
+    const stats = attendanceStats([
+      { date: "2026-12-02", row_id: "rec_primeira", value: 1 },
+      { date: "2026-12-02", row_id: "rec_continuacao", value: 7 },
+      { date: "2026-12-02", row_id: "rec_reentrevista", value: 4 },
+      { date: "2026-12-02", row_id: "ese_g1", value: 20 },
+      { date: "2026-12-02", row_id: "grupo_passe", value: 4 },
+      { date: "2026-12-04", row_id: "recepcao", value: 9 },
+      { date: "2026-12-09", row_id: "rec_sem_ficha", value: 2 }
+    ]);
+    expect(stats.perDay["2026-12-02"]).toBe(24);
+    expect(stats.perDay["2026-12-04"]).toBe(9);
+    // Dia só com recepção não conta como encontro.
+    expect(stats).toMatchObject({ encounters: 2, total: 33 });
+  });
 });
 
 const route = vi.hoisted(() => ({
