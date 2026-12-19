@@ -380,6 +380,12 @@ describe("frequência da Doutrina", () => {
     expect(isValidAttendanceCell("2026-12", "2026-12-04", "entrevista")).toBe(false);
     expect(isValidAttendanceCell("2026-11", "2026-11-06", "palestra")).toBe(true);
     expect(isValidAttendanceCell("2027-01", "2027-01-01", "palestra")).toBe(true);
+    // Grupo do Passe saiu da sexta em dezembro; quarta e domingo continuam com ele.
+    expect(isValidAttendanceCell("2026-11", "2026-11-06", "grupo_passe")).toBe(true);
+    expect(isValidAttendanceCell("2026-12", "2026-12-18", "grupo_passe")).toBe(false);
+    expect(isValidAttendanceCell("2026-12", "2026-12-16", "grupo_passe")).toBe(true);
+    expect(isValidAttendanceCell("2026-12", "2026-12-20", "grupo_passe")).toBe(true);
+    expect(attendanceStats([{ date: "2026-12-18", row_id: "grupo_passe", value: 4 }, { date: "2026-12-18", row_id: "palestra", value: 15 }]).total).toBe(15);
   });
 
   it("calcula total, média por encontro e maior público", () => {

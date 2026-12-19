@@ -36,8 +36,7 @@ export const ATTENDANCE_CONFIG: Record<number, { label: string; rows: Attendance
       ...RECEPTION,
       { section: "Palestra e atividades" },
       { id: "palestra", label: "Palestra Pública" },
-      { id: "mediunica", label: "Mediúnica" },
-      { id: "grupo_passe", label: "Grupo do Passe" }
+      { id: "mediunica", label: "Mediúnica" }
     ]
   },
   6: { label: "SÁBADO", rows: [{ id: "estudo_obra", label: "Estudo de Obra" }, { id: "caravana_lar", label: "Caravana no Lar" }] },
