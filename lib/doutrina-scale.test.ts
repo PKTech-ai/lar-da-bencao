@@ -370,6 +370,18 @@ describe("frequência da Doutrina", () => {
     expect(isValidAttendanceCell("2026-09", "2026-10-07", "mediunica")).toBe(false);
   });
 
+  it("sexta: até novembro de 2026 vale o formato antigo; de dezembro em diante, o grupo Recepção / Atendimento", () => {
+    expect(isValidAttendanceCell("2026-11", "2026-11-06", "recepcao")).toBe(true);
+    expect(isValidAttendanceCell("2026-11", "2026-11-06", "entrevista")).toBe(true);
+    expect(isValidAttendanceCell("2026-11", "2026-11-06", "rec_primeira")).toBe(false);
+    expect(isValidAttendanceCell("2026-12", "2026-12-04", "rec_primeira")).toBe(true);
+    expect(isValidAttendanceCell("2026-12", "2026-12-04", "rec_sem_ficha")).toBe(true);
+    expect(isValidAttendanceCell("2026-12", "2026-12-04", "recepcao")).toBe(false);
+    expect(isValidAttendanceCell("2026-12", "2026-12-04", "entrevista")).toBe(false);
+    expect(isValidAttendanceCell("2026-11", "2026-11-06", "palestra")).toBe(true);
+    expect(isValidAttendanceCell("2027-01", "2027-01-01", "palestra")).toBe(true);
+  });
+
   it("calcula total, média por encontro e maior público", () => {
     const stats = attendanceStats([
       { date: "2026-09-02", row_id: "ese_g1", value: 10 },
@@ -380,20 +392,33 @@ describe("frequência da Doutrina", () => {
     expect(stats).toMatchObject({ encounters: 2, total: 55, average: 28, max: { date: "2026-09-04", total: 40 } });
   });
 
-  it("a Recepção / Atendimento de quarta fica fora do total do dia e do mês (a Recepção de sexta continua somando)", () => {
+  it("a Recepção / Atendimento de quarta e de sexta fica fora do total do dia e do mês", () => {
     const stats = attendanceStats([
       { date: "2026-12-02", row_id: "rec_primeira", value: 1 },
       { date: "2026-12-02", row_id: "rec_continuacao", value: 7 },
       { date: "2026-12-02", row_id: "rec_reentrevista", value: 4 },
       { date: "2026-12-02", row_id: "ese_g1", value: 20 },
       { date: "2026-12-02", row_id: "grupo_passe", value: 4 },
-      { date: "2026-12-04", row_id: "recepcao", value: 9 },
+      { date: "2026-12-04", row_id: "rec_primeira", value: 3 },
+      { date: "2026-12-04", row_id: "palestra", value: 33 },
+      // Linhas antigas da sexta lançadas em dezembro: ficam guardadas, mas não somam.
+      { date: "2026-12-04", row_id: "recepcao", value: 6 },
+      { date: "2026-12-11", row_id: "entrevista", value: 12 },
       { date: "2026-12-09", row_id: "rec_sem_ficha", value: 2 }
     ]);
     expect(stats.perDay["2026-12-02"]).toBe(24);
-    expect(stats.perDay["2026-12-04"]).toBe(9);
-    // Dia só com recepção não conta como encontro.
-    expect(stats).toMatchObject({ encounters: 2, total: 33 });
+    expect(stats.perDay["2026-12-04"]).toBe(33);
+    // Dia só com recepção (ou só com linha antiga) não conta como encontro.
+    expect(stats).toMatchObject({ encounters: 2, total: 57 });
+  });
+
+  it("nos meses antigos a Recepção e a Entrevista de sexta continuam somando", () => {
+    const stats = attendanceStats([
+      { date: "2026-11-06", row_id: "recepcao", value: 6 },
+      { date: "2026-11-06", row_id: "palestra", value: 33 },
+      { date: "2026-11-06", row_id: "entrevista", value: 4 }
+    ]);
+    expect(stats).toMatchObject({ encounters: 1, total: 43 });
   });
 });
 

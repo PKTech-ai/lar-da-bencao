@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMobileDay } from "@/components/mobile-day-columns";
-import { ATTENDANCE_CONFIG, ATTENDANCE_DOWS, type AttendanceValue } from "@/lib/doutrina-attendance";
+import { ATTENDANCE_CONFIG, ATTENDANCE_DOWS, attendanceRows, countsInTotal, type AttendanceValue } from "@/lib/doutrina-attendance";
 import { DAY_HOURS, monthDays } from "@/lib/doutrina-scale";
 
 type Stats = { perDay: Record<string, number>; encounters: number; total: number; average: number; max: { date: string; total: number } | null };
@@ -140,8 +140,8 @@ export function DoctrineAttendanceClient() {
   }, [unsaved]);
 
   const cell = (key: string) => draft.get(key) ?? savedText(saved, key);
-  const dayTotal = useCallback((date: string, dow: number) => ATTENDANCE_CONFIG[dow].rows.reduce((sum, row) => {
-    if (!("id" in row) || row.outsideTotal) return sum;
+  const dayTotal = useCallback((date: string, dow: number) => attendanceRows(date.slice(0, 7), dow).reduce((sum, row) => {
+    if (!("id" in row) || !countsInTotal(date, row.id)) return sum;
     const key = `${date}|${row.id}`;
     return sum + (Number(draft.get(key) ?? savedText(saved, key)) || 0);
   }, 0), [draft, saved]);
@@ -168,6 +168,7 @@ export function DoctrineAttendanceClient() {
       </div>
       {ATTENDANCE_DOWS.map((dow) => {
         const config = ATTENDANCE_CONFIG[dow];
+        const rows = attendanceRows(ym, dow);
         const days = monthDays(ym, dow);
         if (!days.length) return null;
         const dates = days.map((day) => `${ym}-${String(day).padStart(2, "0")}`);
@@ -180,7 +181,7 @@ export function DoctrineAttendanceClient() {
               <table data-grid="">
                 <thead><tr><th>Atividade / classificação</th>{dates.map((d) => <th key={d} data-day={d}>{br(d)}</th>)}</tr></thead>
                 <tbody>
-                  {config.rows.map((row) => "section" in row ? (
+                  {rows.map((row) => "section" in row ? (
                     <tr key={row.section}><td colSpan={dates.length + 1}><strong>{row.section}</strong>{row.note ? <span className="small muted"> · {row.note}</span> : null}</td></tr>
                   ) : (
                     <tr key={row.id}>
@@ -205,7 +206,7 @@ export function DoctrineAttendanceClient() {
           )}</AttendanceDay>
         );
       })}
-      <p className="small muted">Os números são salvos sozinhos logo depois de digitados, e cada salvamento fica no Dedo-duro. O total do dia é a soma das participações nas atividades; a Recepção / Atendimento de quarta-feira não entra na soma. Uma pessoa em mais de uma atividade pode aparecer mais de uma vez na soma.</p>
+      <p className="small muted">Os números são salvos sozinhos logo depois de digitados, e cada salvamento fica no Dedo-duro. O total do dia é a soma das participações nas atividades; o grupo Recepção / Atendimento não entra na soma. Uma pessoa em mais de uma atividade pode aparecer mais de uma vez na soma.</p>
     </div>
   );
 }

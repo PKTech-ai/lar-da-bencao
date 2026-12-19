@@ -1,6 +1,6 @@
 import type { Actor } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { OUTSIDE_TOTAL_ROW_IDS } from "@/lib/doutrina-attendance";
+import { countsInTotal } from "@/lib/doutrina-attendance";
 import { loadPsychOutside, loadRecess, loadScale, loadScaleOptions, reviewScale } from "@/lib/doutrina-data";
 import { parseSlotKey, recessSet, scaleStatusLabel } from "@/lib/doutrina-scale";
 import { isFlagEnabled } from "@/lib/feature-flags";
@@ -168,20 +168,26 @@ export async function painelAssistencia(): Promise<Painel> {
 export async function painelDoutrina(): Promise<Painel> {
   const ym = currentMonth();
   const [numbers, trend, scale, options, outside, recessDays] = await Promise.all([
-    query<{ workers: number; pending: number; public: number }>(
+    query<{ workers: number; pending: number }>(
       `select (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'active') as workers,
-              (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'pending') as pending,
-              (select coalesce(sum(value), 0)::int from app.attendance_counts where department_key = 'doutrina' and to_char(sheet_date, 'YYYY-MM') = $1 and row_id <> all($2::text[])) as public`, [ym, OUTSIDE_TOTAL_ROW_IDS]),
-    query<{ month: string; total: number }>(
+              (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'pending') as pending`),
+    // Os números vêm linha a linha: o que entra na soma depende do formato da frequência de cada mês (mesma conta da tela).
+    query<{ month: string; date: string | null; row_id: string | null; value: number | null }>(
       `with m as (${MONTHS_SQL(6)})
-       select m.month, (select coalesce(sum(value), 0)::int from app.attendance_counts a where a.department_key = 'doutrina' and to_char(a.sheet_date, 'YYYY-MM') = m.month and a.row_id <> all($1::text[])) as total
-         from m order by m.month`, [OUTSIDE_TOTAL_ROW_IDS]),
+       select m.month, to_char(a.sheet_date, 'YYYY-MM-DD') as date, a.row_id, a.value
+         from m left join app.attendance_counts a on a.department_key = 'doutrina' and to_char(a.sheet_date, 'YYYY-MM') = m.month
+        order by m.month`),
     loadScale(ym),
     loadScaleOptions(),
     loadPsychOutside(ym),
     loadRecess(ym)
   ]);
   const n = numbers.rows[0];
+  const participations = new Map<string, number>();
+  for (const r of trend.rows) {
+    const counted = r.date && r.row_id && countsInTotal(r.date, r.row_id) ? int(r.value) : 0;
+    participations.set(r.month, (participations.get(r.month) ?? 0) + counted);
+  }
   const active = scale.month && scale.month.status !== "deleted" ? scale.month : null;
   // Dia de recesso não tem vaga a preencher.
   const recess = recessSet(ym, recessDays);
@@ -190,7 +196,7 @@ export async function painelDoutrina(): Promise<Painel> {
   const conflicts = review ? review.conflicts.length + review.invalid.length : 0;
   return {
     kpis: [
-      { label: "Participações no mês", value: String(n.public), href: "/sistema/doutrina/frequencia" },
+      { label: "Participações no mês", value: String(participations.get(ym) ?? 0), href: "/sistema/doutrina/frequencia" },
       { label: "Vagas sem trabalhador", value: active ? String(empty) : "—", hint: "na escala deste mês", href: "/sistema/doutrina/escalas" },
       { label: "Escala do mês", value: active ? scaleStatusLabel[active.status] : "Não gerada", href: "/sistema/doutrina/escalas" },
       { label: "Trabalhadores ativos", value: String(n.workers), href: "/sistema/doutrina/trabalhadores" }
@@ -202,7 +208,7 @@ export async function painelDoutrina(): Promise<Painel> {
       ...(active && active.status !== "published" ? [{ label: `Escala do mês ainda não publicada (${scaleStatusLabel[active.status].toLowerCase()})`, href: "/sistema/doutrina/escalas" }] : []),
       ...(n.pending ? [{ label: "ficha(s) da Doutrina aguardando a Diretoria", count: n.pending, href: "/sistema/trabalhadores" }] : [])
     ],
-    grafico: { title: "Participações por mês", format: "number", labels: trend.rows.map((r) => monthLabel(r.month)), series: [{ name: "Participações", values: trend.rows.map((r) => r.total) }] },
+    grafico: { title: "Participações por mês", format: "number", labels: [...participations.keys()].map(monthLabel), series: [{ name: "Participações", values: [...participations.values()] }] },
     acoes: [{ label: "Escala do mês", href: "/sistema/doutrina/escalas" }, { label: "Lançar frequência", href: "/sistema/doutrina/frequencia" }]
   };
 }
