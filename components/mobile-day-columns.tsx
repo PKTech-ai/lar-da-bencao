@@ -28,5 +28,5 @@ export function useMobileDay(days: readonly DayOption[], today: string) {
       </div>
     </>
   ) : null;
-  return { day, scope, picker };
+  return { day, scope, picker, choose: setChosen };
 }

@@ -10,7 +10,7 @@ import {
 } from "@/lib/doutrina-data";
 import {
   RECESS_KINDS, THEME_MAX, authorizedWeeks, buildScale, canAddExtra, isExtraPosition, isValidMonth, isWeeklyMed, monthDays, parseFixedKey, parseSlotKey, recessKinds, recessSet, roleOf,
-  scaleStatusLabel, slotAvailability, slotKey, studySequence, validateFixed, validateSlotChoice, weekStart, slotDate, type RecessDay, type ScaleStatus
+  scaleStatusLabel, slotAvailability, slotKey, studySequence, validateFixed, validateSlotValue, weekStart, slotDate, type RecessDay, type ScaleStatus
 } from "@/lib/doutrina-scale";
 
 const monthSchema = z.string().refine(isValidMonth, "Mês inválido.");
@@ -126,14 +126,6 @@ export async function POST(request: Request) {
         // Recesso: as posições ficam vazias e ninguém é escalado nesses dias.
         const recess = recessSet(input.month, await loadRecess(input.month, client));
         const generated = buildScale(input.month, options.workers, options.speakers, options.studies, fixed, outside, recess);
-        // Fixo que ficou de fora num dia por já estar na Mediúnica da outra reunião da semana.
-        const medSkipped: string[] = [];
-        for (const row of fixedRows) {
-          const pattern = fixed.has(row.key) ? parseFixedKey(row.key) : null;
-          if (!pattern) continue;
-          const days = monthDays(input.month, pattern.dow).filter((day) => !recess.has(day) && generated.get(slotKey({ ...pattern, day })) !== `w:${row.worker_id}`);
-          if (days.length) medSkipped.push(`${row.worker_name} (dia ${days.map((d) => String(d).padStart(2, "0")).join(", ")})`);
-        }
         const saved = await client.query<{ id: string }>(
           `insert into app.scale_months (department_key, year, month, status, reviewed, generated_at, created_by, updated_by)
            values ('doutrina', $1, $2, 'generated', false, now(), $3, $3)
@@ -155,9 +147,9 @@ export async function POST(request: Request) {
           category: removed.rowCount ? "Edição" : "Inclusão",
           action: removed.rowCount ? "Exclusão e nova geração de escala" : "Geração de escala",
           ...audit("Escala mensal"), entityId: monthId,
-          details: `${input.month}: ${removed.rowCount ?? 0} removida(s) · ${generated.size} gerada(s) · ${missing} vaga(s) pendente(s) · ${fixed.size} fixo(s)${skipped.length ? ` · fixos ignorados: ${skipped.join("; ")}` : ""}${medSkipped.length ? ` · fixos fora por já estarem na outra Mediúnica da semana: ${medSkipped.join("; ")}` : ""}`
+          details: `${input.month}: ${removed.rowCount ?? 0} removida(s) · ${generated.size} gerada(s) · ${missing} vaga(s) pendente(s) · ${fixed.size} fixo(s)${skipped.length ? ` · fixos ignorados: ${skipped.join("; ")}` : ""}`
         }, client);
-        return { removed: removed.rowCount ?? 0, added: generated.size, missing, fixed: fixed.size, skipped, medSkipped, recess: recess.size };
+        return { removed: removed.rowCount ?? 0, added: generated.size, missing, fixed: fixed.size, skipped, recess: recess.size };
       }
 
       if (!current) throw new AppError("Não há escala ativa neste mês. Gere a escala primeiro.", 404, "SCALE_NOT_FOUND");
@@ -183,24 +175,25 @@ export async function POST(request: Request) {
 
       if (input.action === "publish") {
         if (current.status !== "approved") throw new AppError("Aprove a escala antes de publicar.", 409, "NOT_APPROVED");
-        // A escala de um mês vizinho pode ter mudado depois da aprovação.
-        if (issues) throw new AppError("A escala tem pendências. Use “Conferir”, corrija e aprove de novo antes de publicar.", 409, "PENDING_ISSUES");
         await setStatus("published", true, ", published_at=now()");
         await appendAudit(author, { category: "Edição", action: "Publicação de escala", ...audit("Escala mensal"), entityId: current.id, details: input.month }, client);
         return { status: "published" };
       }
 
-      if (input.action === "check" || issues) {
+      if (input.action === "check") {
         await setStatus(issues ? "pending_issues" : "checked", true);
         await appendAudit(author, {
           category: "Edição", action: "Conferência de escala", ...audit("Escala mensal"), entityId: current.id,
-          result: issues && input.action === "approve" ? "denied" : "success",
           details: `${input.month}: ${review.conflicts.length} conflito(s), ${review.invalid.length} posição(ões) inválida(s)`
         }, client);
         return { status: issues ? "pending_issues" : "checked", review, approved: false };
       }
       await setStatus("approved", true);
-      await appendAudit(author, { category: "Edição", action: "Aprovação de escala", ...audit("Escala mensal"), entityId: current.id, details: input.month }, client);
+      // Conflito não impede aprovar nem publicar: fica à vista na tela e registrado aqui.
+      await appendAudit(author, {
+        category: "Edição", action: "Aprovação de escala", ...audit("Escala mensal"), entityId: current.id,
+        details: `${input.month}${issues ? ` · com ${review.conflicts.length} conflito(s) e ${review.invalid.length} posição(ões) inválida(s)` : ""}`
+      }, client);
       return { status: "approved", review, approved: true };
     });
     return Response.json(result);
@@ -235,22 +228,19 @@ export async function PATCH(request: Request) {
       if (input.value && recess.has(slot.day)) throw recessError(input.month, slot.day, closed);
       const options = await loadScaleOptions(client);
       const outside = await loadMedOutside(input.month, client);
-      // Autorização da Doutrina: gravada antes da posição, porque o banco confere na hora.
+      // Autorização da Doutrina (opcional): tira o vermelho da semana e guarda o motivo.
       const workerId = input.value.startsWith("w:") ? input.value.slice(2) : null;
-      const authorizations = await loadAuthorizations(input.month, client);
-      const authorized = new Set(authorizedWeeks(authorizations));
+      const authorized = authorizedWeeks(await loadAuthorizations(input.month, client));
       let authorizedNow = "";
       if (input.authorize) {
         if (!workerId || !slotAvailability(input.month, slot, workerId, { assignments: scale.assignments, outside, authorized }).needsAuthorization) {
           throw new AppError("Esta escolha não precisa de autorização da Doutrina.", 409, "NOT_NEEDED");
         }
         if (!(await canAuthorizeWeek(actor, client))) throw new AppError("Só a coordenação da Doutrina ou o Administrador pode autorizar.", 403, "FORBIDDEN");
-        const week = weekStart(slotDate(input.month, slot.day));
-        authorized.add(`${workerId}|${week}`);
         authorizedNow = `${options.workers.find((w) => w.id === workerId)?.name ?? "Trabalhador"} — ${input.authorize}`;
       }
-      // Ninguém em duas funções na mesma data; Mediúnica só numa das reuniões (quarta ou sexta) da semana, salvo autorização.
-      const problem = validateSlotChoice(input.month, slot, input.value, { ...options, assignments: scale.assignments, outside, authorized });
+      // Só a ficha e o modelo valem aqui. Conflito não impede a escolha: a tela mostra em vermelho nos dois lugares.
+      const problem = validateSlotValue(slot, input.value, { ...options, assignments: scale.assignments });
       if (problem) throw new AppError(problem, 409, "SLOT_INVALID");
       if (input.authorize) await saveAuthorization(client, workerId!, weekStart(slotDate(input.month, slot.day)), input.authorize, actor.id);
       const before = scale.assignments.get(input.key);
@@ -277,11 +267,11 @@ export async function PATCH(request: Request) {
           let target = slotKey({ ...slot, day });
           if (current.get(target)) target = slotKey({ ...slot, day, pos: Math.max(roleOf(slot).min, ...keys.map((k) => Number(k.split("|")[4]) + 1)) });
           // Já está na outra Mediúnica (quarta/sexta) dessa semana: fica de fora (a autorização vale só para a data escolhida).
-          if (isWeeklyMed(slot) && slotAvailability(input.month, parseSlotKey(target)!, input.value.slice(2), { assignments: current, outside }).blocked) {
+          if (isWeeklyMed(slot) && slotAvailability(input.month, parseSlotKey(target)!, input.value.slice(2), { assignments: current, outside }).conflict) {
             medDays.push(day);
             continue;
           }
-          if (validateSlotChoice(input.month, parseSlotKey(target)!, input.value, { ...options, assignments: current, outside })) continue;
+          if (validateSlotValue(parseSlotKey(target)!, input.value, { ...options, assignments: current })) continue;
           await insertSlots(client, scale.month.id, input.month, [[target, input.value]], { edited: true, extra: true });
           current.set(target, input.value);
           followed.push(day);

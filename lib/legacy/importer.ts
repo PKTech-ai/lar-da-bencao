@@ -214,7 +214,7 @@ export async function applyPlan(client: PoolClient, importId: string, plan: Impo
       else if (value.startsWith("s:")) mapped = (await lookup("speaker", value.slice(2))) ? `s:${await lookup("speaker", value.slice(2))}` : "";
       else if (value.startsWith("t:")) mapped = (await lookup("study", `doutrina:${value.slice(2)}`)) ? `t:${await lookup("study", `doutrina:${value.slice(2)}`)}` : "";
       if (value && !mapped) unmapped += 1;
-      if (mapped.startsWith("w:") && slotAvailability(s.month, parseSlotKey(slot)!, mapped.slice(2), { assignments: kept, outside }).blocked) {
+      if (mapped.startsWith("w:") && slotAvailability(s.month, parseSlotKey(slot)!, mapped.slice(2), { assignments: kept, outside }).conflict) {
         dropped += 1;
         mapped = "";
       }

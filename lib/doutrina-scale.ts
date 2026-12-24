@@ -209,7 +209,8 @@ export function roleOf(slot: Pick<Slot, "dow" | "si" | "ri">) {
  * RN-ESC-001 — exclusividade semanal da Mediúnica: quem está na de quarta (dirigente, passista ou psicofônico) não entra
  * na de sexta da mesma semana, nem o contrário, salvo autorização da coordenação da Doutrina.
  * As demais atividades (e a mediúnica de segunda e de domingo) não entram nesta regra.
- * O banco repete a regra pelo rótulo "MEDIÚNICA → …" (migração 202612241200_mediunica_semana.sql).
+ * Não trava a escolha: o conflito aparece em vermelho nos dois lugares e quem monta a escala decide. Só a geração
+ * automática evita o conflito. A autorização tira o vermelho e guarda o motivo.
  */
 export function isWeeklyMed(slot: Pick<Slot, "dow" | "si" | "ri">) {
   return (slot.dow === 3 || slot.dow === 5) && roleOf(slot).section === mediunica;
@@ -285,10 +286,11 @@ export function medInWeek(ym: string, slot: Slot, workerId: string, context: Sca
 }
 
 /**
- * Verde: disponível. Azul: já está na Mediúnica da quarta ou da sexta da semana. Vermelho: já escalado em outra função na data.
- * `needsAuthorization`: o bloqueio é o da semana, que a coordenação da Doutrina pode autorizar (o da mesma data, nunca).
+ * Verde: disponível. Vermelho: conflito (outra função na mesma data, ou a outra Mediúnica da semana) — avisa, não impede.
+ * Azul: só informa (está na Mediúnica da semana e a posição é de outra atividade, ou a semana foi autorizada).
+ * `needsAuthorization`: o conflito é o da semana, que a coordenação da Doutrina pode autorizar.
  */
-export type Availability = { color: "green" | "blue" | "red"; blocked: boolean; note: string; message: string; needsAuthorization?: boolean };
+export type Availability = { color: "green" | "blue" | "red"; conflict: boolean; note: string; message: string; needsAuthorization?: boolean };
 
 /** Folhas em que a RN-ESC-001 aparece (quarta e sexta). Nos outros dias (domingo, segunda...) a pessoa é escalada só pela ficha. */
 export function medRuleDay(dow: number) {
@@ -297,7 +299,7 @@ export function medRuleDay(dow: number) {
 
 /**
  * Disponibilidade de um trabalhador para uma posição, olhando a escala aberta e os meses vizinhos.
- * Bloqueia duas funções na mesma data (qualquer atividade) e a Mediúnica de quarta e de sexta na mesma semana,
+ * É conflito (só aviso): duas funções na mesma data (qualquer atividade) e a Mediúnica de quarta e de sexta na mesma semana,
  * salvo semana autorizada pela Doutrina. Nas demais atividades da quarta e da sexta o azul só informa; nos outros dias não há azul.
  */
 export function slotAvailability(ym: string, slot: Slot, workerId: string, context: ScaleContext,
@@ -308,20 +310,20 @@ export function slotAvailability(ym: string, slot: Slot, workerId: string, conte
     const role = roleOf(parseSlotKey(busy)!);
     const where = `${role.section.n} → ${role.label}`;
     return {
-      color: "red", blocked: true, note: `já escalado em ${where} neste dia`,
-      message: `Este trabalhador já está escalado em ${where} nesta data. Ninguém exerce duas funções na mesma data: tire-o de lá antes.`
+      color: "red", conflict: true, note: `já escalado em ${where} neste dia`,
+      message: `Este trabalhador também está escalado em ${where} nesta data.`
     };
   }
   const booked = medRuleDay(slot.dow) ? medInWeek(ym, slot, workerId, context, index) : null;
   if (booked) {
     const info = `Mediúnica em ${shortDate(booked.date)} (${DAY_NAME[dowOf(booked.date)]})${booked.role ? ` · ${booked.role}` : ""}`;
-    if (!isWeeklyMed(slot)) return { color: "blue", blocked: false, note: info, message: `Já escalado nesta semana: ${info}` };
+    if (!isWeeklyMed(slot)) return { color: "blue", conflict: false, note: info, message: `Já escalado nesta semana: ${info}` };
     if (context.authorized?.has(medWeekKey(workerId, booked.date))) {
-      return { color: "blue", blocked: false, note: `${info} · autorizado pela Doutrina`, message: `Autorizado pela Doutrina nesta semana: ${info}` };
+      return { color: "blue", conflict: false, note: `${info} · autorizado pela Doutrina`, message: `Autorizado pela Doutrina nesta semana: ${info}` };
     }
-    return { color: "blue", blocked: true, needsAuthorization: true, note: info, message: medWeekMessage(booked.date) };
+    return { color: "red", conflict: true, needsAuthorization: true, note: info, message: medWeekMessage(booked.date) };
   }
-  return { color: "green", blocked: false, note: "", message: "" };
+  return { color: "green", conflict: false, note: "", message: "" };
 }
 
 /** A outra reunião da semana na Mediúnica: a sexta da quarta, ou a quarta da sexta (data `AAAA-MM-DD`). */
@@ -389,7 +391,7 @@ export function parseFixedKey(key: string): FixedPattern | null {
 
 /**
  * Regras para marcar um fixo (puras): só trabalhador, posição prevista no modelo, com a função e o dia na ficha,
- * uma função fixa por dia e, pela RN-ESC-001, nunca fixo na Mediúnica de quarta e na de sexta ao mesmo tempo.
+ * e uma função fixa por dia. Fixo na Mediúnica de quarta e na de sexta é aceito e aparece como conflito.
  */
 export function validateFixed(pattern: FixedPattern, worker: ScaleWorker | undefined, current: ReadonlyMap<string, string>): string | null {
   const row = TEMPLATES[pattern.dow]?.[pattern.si]?.r[pattern.ri];
@@ -405,10 +407,6 @@ export function validateFixed(pattern: FixedPattern, worker: ScaleWorker | undef
     const other = parseFixedKey(key);
     if (!other) continue;
     if (other.dow === pattern.dow) return `${worker.name} já está fixo em ${TEMPLATES[other.dow][other.si].n} neste dia.`;
-    if (isWeeklyMed(pattern) && isWeeklyMed(other)) {
-      return `${worker.name} já é fixo na Mediúnica de ${WEEKDAY[other.dow]}. `
-        + "Quem trabalha na Mediúnica da quarta não trabalha na da sexta da mesma semana, nem o contrário.";
-    }
   }
   return null;
 }
@@ -432,8 +430,7 @@ export function supersededFixed(pattern: FixedPattern, worker: ScaleWorker | und
  * Gera a escala do mês. `fixed` (`dia-da-semana|seção|linha|posição` → trabalhador) entra primeiro em todas as
  * ocorrências e já conta na divisão do mês; o restante segue a regra de sempre. Sem fixos, o resultado é o mesmo de antes.
  * `outside`: escalados na Mediúnica de quarta e sexta dos meses vizinhos nas semanas que viram o mês (RN-ESC-001).
- * O fixo que cairia na outra reunião da semana em que a pessoa já está na Mediúnica fica de fora naquele dia.
- * A geração nunca usa autorização: ela vale só para a escolha feita à mão, data a data.
+ * O sorteio evita quem já está na outra Mediúnica da semana; o fixo entra sempre (foi escolhido) e o conflito aparece na tela.
  * `closed`: dias de recesso — as posições existem, vazias, e ninguém é escalado nem conta na divisão do mês.
  */
 export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers: readonly ScaleSpeaker[], studies: readonly ScaleStudy[],
@@ -478,7 +475,6 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
       for (const { pattern, id } of fixedPatterns) {
         if (pattern.dow !== dow || used.has(id)) continue;
         const med = isWeeklyMed(pattern);
-        if (med && bookedElsewhere(date, id)) continue;
         assignments.set(slotKey({ ...pattern, day }), `w:${id}`);
         used.add(id);
         if (med) book(date, id);
@@ -591,7 +587,7 @@ export function studySequence(studies: readonly ScaleStudy[], chosenId: string, 
 
 /**
  * Valida a pessoa ou o estudo de uma posição contra o modelo e a ficha (função, dia, aprovação).
- * Não olha o restante da escala: para a escolha manual use `validateSlotChoice`.
+ * Não olha o restante da escala: conflito não impede a escolha (`slotAvailability` e `findConflicts` avisam).
  */
 export function validateSlotValue(
   slot: Slot,
@@ -618,22 +614,6 @@ export function validateSlotValue(
   if (!worker) return "Trabalhador sem aprovação da Diretoria ou fora da Doutrina.";
   if (!eligible(worker, type, slot.dow)) return `Trabalhador sem a função ${type} ou indisponível neste dia.`;
   return null;
-}
-
-/**
- * Escolha manual (inclusão, troca, substituição): ficha e modelo, mais a escala inteira e os meses vizinhos —
- * ninguém em duas funções na mesma data e ninguém na Mediúnica de quarta e na de sexta da mesma semana sem autorização (RN-ESC-001).
- */
-export function validateSlotChoice(
-  ym: string,
-  slot: Slot,
-  value: string,
-  context: ScaleContext & { workers: readonly ScaleWorker[]; speakers: readonly ScaleSpeaker[]; studies: readonly ScaleStudy[] }
-): string | null {
-  const problem = validateSlotValue(slot, value, context);
-  if (problem || !value.startsWith("w:")) return problem;
-  const availability = slotAvailability(ym, slot, value.slice(2), context);
-  return availability.blocked ? availability.message : null;
 }
 
 export type ScaleStatus = "generated" | "in_review" | "pending_issues" | "checked" | "approved" | "published" | "deleted";

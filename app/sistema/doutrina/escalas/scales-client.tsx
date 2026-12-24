@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useMobileDay } from "@/components/mobile-day-columns";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  DAY_HOURS, DAY_NAME, DOW_ORDER, FREE_THEME, MED_SHEET_NAME, RECESS_KINDS, RECESS_KIND_KEYS, TEMPLATES, THEME_MAX, authorizedWeeks, availabilityIndex, canAddExtra, medSheetBlocks, medSheetWeeks, monthDays, pairedMeetingLabel, shortDate, weekStart, isWeeklyMed, parseSlotKey, medRuleDay,
+  DAY_HOURS, DAY_NAME, DOW_ORDER, FREE_THEME, MED_SHEET_NAME, RECESS_KINDS, RECESS_KIND_KEYS, TEMPLATES, THEME_MAX, authorizedWeeks, availabilityIndex, canAddExtra, findConflicts, medSheetBlocks, medSheetWeeks, monthDays, pairedMeetingLabel, shortDate, weekStart, isWeeklyMed, parseSlotKey, medRuleDay,
   medWeekMessage, acceptsTypedStudy, recessKinds, recessSet, roleOf, rowOrder, slotAvailability, slotKey, typedStudyNoun, typedThemeText, typedThemeValue,
   type Availability, type Conflict, type MedAuthorization, type MedBooking, type RecessDay, type RecessKind, type ScaleSpeaker, type ScaleStatus, type ScaleStudy, type ScaleWorker
 } from "@/lib/doutrina-scale";
@@ -89,6 +89,14 @@ function describeSlot(key: string, ym: string) {
   return `${String(slot.day).padStart(2, "0")}/${ym.slice(5)} · ${DAY_NAME[slot.dow]} · ${role.section.n} → ${role.label}${slot.pos ? ` ${slot.pos + 1}` : ""}`;
 }
 
+/** "15/01 · SEXTA · PASSIT." para o aviso pequeno embaixo do nome. */
+function shortSlot(key: string, ym: string) {
+  const slot = parseSlotKey(key);
+  if (!slot) return key;
+  const role = roleOf(slot);
+  return `${String(slot.day).padStart(2, "0")}/${ym.slice(5)} · ${DAY_NAME[slot.dow].replace("-FEIRA", "")} · ${role.section.n} ${role.label}`;
+}
+
 export function ScalesClient() {
   const [ym, setYm] = useState(currentMonth);
   /** Folha aberta: um dia da semana ou a folha única da Mediúnica (segunda, quarta e sexta). */
@@ -157,38 +165,46 @@ export function ScalesClient() {
     void call("POST", { action, version }, (body) => {
       if (action === "generate" || action === "regenerate") {
         const skipped = (body.skipped as string[] | undefined) ?? [];
-        const medSkipped = (body.medSkipped as string[] | undefined) ?? [];
         return `Escala gerada: ${body.added} posição(ões), ${body.missing} vaga(s) pendente(s), ${body.fixed ?? 0} fixo(s) mantido(s).`
           + (Number(body.recess) ? ` ${body.recess} dia(s) de recesso ou evento ficaram sem ninguém escalado.` : "")
-          + (skipped.length ? ` Fixos que não valem mais (afastados ou sem a função/dia na ficha): ${skipped.join("; ")}.` : " Confira funções e trabalhadores.")
-          + (medSkipped.length ? ` Fixos que ficaram de fora por já estarem na outra Mediúnica da semana: ${medSkipped.join("; ")}.` : "");
+          + (skipped.length ? ` Fixos que não valem mais (afastados ou sem a função/dia na ficha): ${skipped.join("; ")}.` : " Confira funções e trabalhadores.");
       }
       if (action === "delete") return `Escala excluída (${body.removed} posição(ões)).`;
       if (action === "publish") return "Escala publicada.";
-      if (body.status === "pending_issues") return action === "approve" ? "Existem duplicidades ou conflitos. Corrija antes de aprovar." : "Conferência concluída com pendências.";
-      return action === "approve" ? "Escala aprovada." : "Escala conferida sem conflitos.";
+      const review = body.review as Payload["review"];
+      const issues = (review?.conflicts.length ?? 0) + (review?.invalid.length ?? 0);
+      if (action === "approve") return issues ? `Escala aprovada com ${issues} pendência(s), mostrada(s) em vermelho.` : "Escala aprovada.";
+      return issues ? `Conferência concluída: ${issues} pendência(s), mostrada(s) em vermelho.` : "Escala conferida sem conflitos.";
     });
   }
+
+  /** Posição para onde o clique num conflito leva, assim que ela aparecer na tela. */
+  const [jump, setJump] = useState<{ key: string } | { date: string; value: string } | null>(null);
+  useEffect(() => {
+    if (!jump || !data) return;
+    const selects = [...document.querySelectorAll<HTMLSelectElement>(".scale-sheet select[data-slot]")];
+    const found = "key" in jump ? selects.find((s) => s.dataset.slot === jump.key)
+      : selects.find((s) => s.dataset.date === jump.date && s.value === jump.value && s.classList.contains("slot-duplicate"));
+    if (!found) return;
+    found.scrollIntoView({ block: "center", inline: "center" });
+    found.focus({ preventScroll: true });
+    found.classList.add("slot-jump");
+    const timer = setTimeout(() => found.classList.remove("slot-jump"), 2500);
+    return () => { clearTimeout(timer); found.classList.remove("slot-jump"); };
+  }, [jump, data, sheet, ym]);
 
   const byKey = useMemo(() => new Map(Object.entries(data?.assignments ?? {})), [data]);
   const edited = useMemo(() => new Set(data?.edited ?? []), [data]);
   const extras = useMemo(() => new Set(data?.extras ?? []), [data]);
-  // Duplicidade na hora (mesmo trabalhador duas vezes no mesmo dia), sem esperar a conferência.
-  const duplicateKeys = useMemo(() => {
-    const byDay = new Map<string, string[]>();
-    for (const [key, value] of byKey) {
-      const slot = value.startsWith("w:") ? parseSlotKey(key) : null;
-      if (!slot) continue;
-      const id = `${slot.dow}|${slot.day}|${value}`;
-      byDay.set(id, [...(byDay.get(id) ?? []), key]);
-    }
-    return new Set([
-      ...[...byDay.values()].filter((keys) => keys.length > 1).flat(),
-      ...(data?.review?.conflicts ?? []).flatMap((c) => c.keys)
-    ]);
-  }, [byKey, data]);
   const conflictKeys = useMemo(() => new Set((data?.review?.invalid ?? []).map((i) => i.key)), [data]);
   const context = useMemo(() => ({ assignments: byKey, outside: data?.outside ?? [], authorized: authorizedWeeks(data?.authorizations ?? []) }), [byKey, data]);
+  // Conflitos na hora, sem esperar a conferência: ficam em vermelho em todos os lugares em que a pessoa está.
+  const conflicts = useMemo(() => findConflicts(byKey, ym, context.outside, context.authorized), [byKey, ym, context]);
+  const conflictByKey = useMemo(() => {
+    const map = new Map<string, Conflict[]>();
+    for (const c of conflicts) for (const k of c.keys) map.set(k, [...(map.get(k) ?? []), c]);
+    return map;
+  }, [conflicts]);
   const index = useMemo(() => availabilityIndex(ym, context), [ym, context]);
   const workerName = useMemo(() => new Map((data?.options.workers ?? []).map((w) => [w.id, w.name])), [data]);
   const fixedByKey = useMemo(() => new Map((data?.fixed ?? []).map((f) => [f.key, f])), [data]);
@@ -227,21 +243,19 @@ export function ScalesClient() {
       const days = (list: unknown) => ((list as number[] | undefined) ?? []).map((d) => String(d).padStart(2, "0")).join(", ");
       const skipped = days(body.busyDays);
       const moved = days(body.movedDays);
-      const med = days(body.medDays);
       const recessed = days(body.recessDays);
       const replaced = ((body.replaced as string[] | undefined) ?? []).join(", ");
       return `${name} agora é fixo 📌 nesta função e já foi colocado em todas as semanas do mês.`
         + (replaced ? ` O fixo antigo em ${replaced}, que não estava valendo, foi retirado.` : "")
         + (moved ? ` No(s) dia(s) ${moved} saiu da outra atividade em que estava: escolha quem fica no lugar.` : "")
         + (skipped ? ` Fora do(s) dia(s) ${skipped}: indisponível na ficha.` : "")
-        + (med ? ` Fora do(s) dia(s) ${med}: já está na outra Mediúnica da semana.` : "")
         + (recessed ? ` Fora do(s) dia(s) ${recessed}: recesso ou evento.` : "");
     }, "/api/doutrina/scale/fixed");
   }
 
   /**
-   * Opções da posição. Trabalhadores com 🟢 disponível, 🔵 já na Mediúnica da quarta/sexta da semana (bloqueia só a outra
-   * reunião mediúnica, salvo autorização; nas demais atividades só informa) e 🔴 já escalado em outra função na data. Quem está na posição
+   * Opções da posição. Trabalhadores com 🟢 disponível, 🔴 em conflito (outra função na data ou a outra
+   * Mediúnica da semana) e 🔵 só informação (está na Mediúnica da semana). Todos podem ser escolhidos. Quem está na posição
    * aparece só com o nome (o ícone só quando há algo a notar), para a folha continuar limpa.
    */
   function options(key: string, current: string): Choice[] {
@@ -300,20 +314,12 @@ export function ScalesClient() {
     return list;
   }
 
-  /** Escolha na lista: recusa na hora o que a regra não permite (o servidor e o banco recusam de novo). */
+  /** Escolha na lista: conflito não impede, só avisa e pinta os dois lugares de vermelho. */
   function choose(key: string, value: string, choices: Choice[]) {
     const picked = choices.find((c) => c.value === value);
-    if (picked?.availability?.blocked) {
-      setMessage("");
-      if (picked.availability.needsAuthorization && data?.canAuthorize) {
-        setError("");
-        setAuthorizing({ key, value, message: picked.availability.message, reason: "" });
-        return;
-      }
-      setError(picked.availability.message);
-      return;
-    }
-    const heads = picked?.availability?.color === "blue" ? ` Atenção: ${data?.options.workers.find((w) => `w:${w.id}` === value)?.name ?? "Esta pessoa"} já está escalada nesta semana: ${picked.availability.note}` : "";
+    const heads = picked?.availability?.conflict
+      ? ` ⚠ Conflito: ${data?.options.workers.find((w) => `w:${w.id}` === value)?.name ?? "esta pessoa"} — ${picked.availability.note} · os dois lugares ficaram em vermelho.`
+      : picked?.availability?.color === "blue" ? ` Atenção: ${data?.options.workers.find((w) => `w:${w.id}` === value)?.name ?? "Esta pessoa"} já está escalada nesta semana: ${picked.availability.note}` : "";
     void call("PATCH", { key, value, version, series: extras.has(key) }, (body) => {
       const days = (list: unknown) => ((list as number[] | undefined) ?? []).map((d) => String(d).padStart(2, "0")).join(", ");
       const busy = days(body.busyDays);
@@ -375,6 +381,32 @@ export function ScalesClient() {
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
   const mobile = useMobileDay(sheet === "med" ? medSheetWeeks(ym).map((week) => ({ key: week, label: `Semana de ${shortDate(week)}` })) : dates.map((d) => ({ key: String(d).padStart(2, "0"), label: `${String(d).padStart(2, "0")}/${ym.slice(5)}${recessKind.has(d) ? ` · ${RECESS_KINDS[recessKind.get(d)!].short}` : ""}` })), sheet === "med" ? today : todayKey);
 
+  /**
+   * Leva até a posição: abre o mês e a folha (fica na folha única da Mediúnica, se já estiver nela), escolhe o dia no
+   * celular, rola até a lista e a destaca, pronta para trocar. `date` sem `key`: posição da escala de outro mês.
+   */
+  function goTo(target: { key: string } | { date: string; workerId: string }) {
+    const slot = "key" in target ? parseSlotKey(target.key) : null;
+    const date = slot ? `${ym}-${pad(slot.day)}` : "date" in target ? target.date : "";
+    if (!date) return;
+    const targetDow = slot?.dow ?? new Date(`${date}T12:00:00Z`).getUTCDay();
+    const med = sheet === "med" && blocks.some((b) => b.dow === targetDow && (!slot || b.si === slot.si));
+    if (!med) setSheet(targetDow);
+    if (date.slice(0, 7) !== ym) setYm(date.slice(0, 7));
+    setTyping(null);
+    setAuthorizing(null);
+    mobile.choose(med ? weekStart(date) : date.slice(8, 10));
+    setJump("key" in target ? { key: target.key } : { date, value: `w:${target.workerId}` });
+  }
+
+  /** Os outros lugares do mesmo conflito, para ir de um ao outro. */
+  function otherPlaces(key: string) {
+    return (conflictByKey.get(key) ?? []).flatMap((c) => [
+      ...c.keys.filter((k) => k !== key).map((k) => ({ id: k, label: shortSlot(k, ym), target: { key: k } })),
+      ...(c.outsideDates ?? []).map((d) => ({ id: d, label: `${shortDate(d)} · MEDIÚNICA`, target: { date: d, workerId: c.workerId } }))
+    ]);
+  }
+
   return (
     <div className="grid">
       <section className="card no-print">
@@ -418,7 +450,7 @@ export function ScalesClient() {
         </div>
         <p className="small" style={{ marginBottom: 0 }}>
           <strong>Situação:</strong> {data?.month ? data.month.statusLabel : "Sem escala neste mês"}
-          {active ? <> · {edited.size} alteração(ões) manual(is) · {active.reviewed ? `${(data?.review?.conflicts.length ?? 0) + (data?.review?.invalid.length ?? 0)} pendência(s)` : "Não conferida"}</> : null}
+          {active ? <> · {edited.size} alteração(ões) manual(is) · {active.reviewed ? `${conflicts.length + (data?.review?.invalid.length ?? 0)} pendência(s)` : "Não conferida"}</> : null}
         </p>
       </section>
 
@@ -426,7 +458,7 @@ export function ScalesClient() {
       {message ? <div className="success" role="status">{message}</div> : null}
       {authorizing ? (
         <form className="card no-print" role="group" aria-label="Autorização da Doutrina" onSubmit={(e) => { e.preventDefault(); authorize(); }}>
-          <h2>Precisa de autorização da Doutrina</h2>
+          <h2>Autorização da Doutrina</h2>
           <p><strong>{workerName.get(authorizing.value.slice(2)) ?? "Trabalhador"}</strong> · {describeSlot(authorizing.key, ym)}</p>
           <p className="small">{authorizing.message}</p>
           <label>Motivo da autorização
@@ -434,7 +466,7 @@ export function ScalesClient() {
               onChange={(e) => setAuthorizing({ ...authorizing, reason: e.target.value })} />
           </label>
           <div className="row-actions" style={{ marginTop: 12 }}>
-            <button type="submit" className="button primary" disabled={busy || authorizing.reason.trim().length < 3}>Autorizar e escalar</button>
+            <button type="submit" className="button primary" disabled={busy || authorizing.reason.trim().length < 3}>Autorizar</button>
             <button type="button" className="button" onClick={() => setAuthorizing(null)}>Cancelar</button>
           </div>
         </form>
@@ -466,27 +498,30 @@ export function ScalesClient() {
         </section>
       ) : null}
 
-      {data?.review && (data.review.conflicts.length || data.review.invalid.length) ? (
+      {active && data && (conflicts.length || data.review?.invalid.length) ? (
         <section className="card no-print">
-          <h2>Resultado da conferência</h2>
+          <h2 style={{ color: "var(--danger)" }}>Conflitos na escala ({conflicts.length + (data.review?.invalid.length ?? 0)})</h2>
+          <p className="small muted">Toque no lugar para ir até lá e trocar. O conflito não impede aprovar nem publicar.</p>
           <div className="history-list">
-            {data.review.conflicts.map((c) => (
+            {conflicts.map((c) => (
               <article key={c.id}>
                 {c.type === "med_week" ? <>
                   <strong>{workerName.get(c.workerId) ?? "Trabalhador"} — Mediúnica na quarta e na sexta da mesma semana</strong>
-                  <p className="small">{medWeekMessage(firstMedDate(c, ym))} Troque a pessoa em uma das duas reuniões{data.canAuthorize ? " ou autorize" : ""}.</p>
-                  {data.canAuthorize ? <button type="button" className="button" disabled={readOnly}
-                    onClick={() => setAuthorizing({ key: c.keys[c.keys.length - 1], value: `w:${c.workerId}`, message: medWeekMessage(firstMedDate(c, ym)), reason: "" })}>Autorizar</button> : null}
+                  <p className="small">{medWeekMessage(firstMedDate(c, ym))} </p>
                 </> : <>
                   <strong>{workerName.get(c.workerId) ?? "Trabalhador"} — Duplicidade no mesmo dia</strong>
                   <p className="small">Aparece em mais de uma atividade no mesmo dia e horário.</p>
                 </>}
-                {c.keys.map((k) => <p key={k} className="small muted">{describeSlot(k, ym)}</p>)}
-                {(c.outsideDates ?? []).map((d) => <p key={d} className="small muted">{fmtDate(d)} · {DAY_NAME[new Date(`${d}T12:00:00Z`).getUTCDay()]} · MEDIÚNICA (escala de outro mês)</p>)}
+                <div className="row-actions" style={{ marginTop: 8 }}>
+                {c.keys.map((k) => <button key={k} type="button" className="button conflict-link" onClick={() => goTo({ key: k })}>➜ {describeSlot(k, ym)}</button>)}
+                {(c.outsideDates ?? []).map((d) => <button key={d} type="button" className="button conflict-link" onClick={() => goTo({ date: d, workerId: c.workerId })}>➜ {fmtDate(d)} · {DAY_NAME[new Date(`${d}T12:00:00Z`).getUTCDay()]} · MEDIÚNICA (escala de outro mês)</button>)}
+                {c.type === "med_week" && data.canAuthorize ? <button type="button" className="button" disabled={readOnly}
+                  onClick={() => setAuthorizing({ key: c.keys[c.keys.length - 1], value: `w:${c.workerId}`, message: medWeekMessage(firstMedDate(c, ym)), reason: "" })}>Autorizar (tira o vermelho)</button> : null}
+                </div>
               </article>
             ))}
-            {data.review.invalid.map((i) => (
-              <article key={i.key}><strong>{describeSlot(i.key, ym)}</strong><p className="small">{i.message}</p></article>
+            {(data.review?.invalid ?? []).map((i) => (
+              <article key={i.key}><button type="button" className="button conflict-link" onClick={() => goTo({ key: i.key })}>➜ {describeSlot(i.key, ym)}</button><p className="small">{i.message}</p></article>
             ))}
           </div>
         </section>
@@ -512,8 +547,8 @@ export function ScalesClient() {
           {data?.canEdit ? (
             <p className="small muted no-print scale-legend">
               {sheet === "med" || medRuleDay(sheet)
-                ? "Ao escolher: 🟢 disponível · 🔵 já está na Mediúnica da quarta ou da sexta desta semana (só entra na outra com autorização da Doutrina) · 🔴 já escalado em outra função nesta data"
-                : "Ao escolher: 🟢 disponível · 🔴 já escalado em outra função nesta data. A regra da Mediúnica vale só entre quarta e sexta: neste dia, a pessoa é escalada conforme o dia disponível na ficha."}
+                ? "Ao escolher: 🟢 disponível · 🔴 conflito: já está em outra função nesta data ou na outra Mediúnica (quarta/sexta) desta semana · 🔵 só informação: está na Mediúnica desta semana. Dá para escolher qualquer um; o conflito fica em vermelho nos dois lugares"
+                : "Ao escolher: 🟢 disponível · 🔴 conflito: já está em outra função nesta data (dá para escolher, e fica em vermelho nos dois lugares). A regra da Mediúnica vale só entre quarta e sexta: neste dia, a pessoa é escalada conforme o dia disponível na ficha."}
               {sheet === "med" ? ". Cada coluna é uma semana." : ""}
             </p>
           ) : null}
@@ -553,9 +588,9 @@ export function ScalesClient() {
                                 const pinOk = pinned && current === `w:${pinned.worker_id}`;
                                 const choices = options(key, current);
                                 const occupant = current.startsWith("w:") ? choices.find((c) => c.value === current)?.availability : undefined;
-                                const medClash = occupant?.color === "blue" && occupant.blocked;
-                                const cls = [edited.has(key) ? "slot-edited" : "", duplicateKeys.has(key) ? "slot-duplicate" : "", conflictKeys.has(key) ? "slot-conflict" : "",
-                                  medClash ? "slot-psych" : "", pinOk ? "slot-fixed" : ""].join(" ");
+                                const clash = conflictByKey.has(key);
+                                const cls = [edited.has(key) ? "slot-edited" : "", clash ? "slot-duplicate" : "", conflictKeys.has(key) ? "slot-conflict" : "",
+                                  pinOk && !clash ? "slot-fixed" : ""].join(" ");
                                 const canPin = Boolean(data?.canEdit) && !busy && roleOf({ dow, si, ri }).type !== "STUDY" && Boolean(pinned || current.startsWith("w:"));
                                 const pin = canPin ? (
                                   <button type="button" className={`pin-button${pinned ? " is-pinned" : ""}`} onClick={() => togglePin(patternKey, current)}
@@ -582,8 +617,8 @@ export function ScalesClient() {
                                   );
                                 }
                                 const select = (
-                                  <select key={key} aria-label={describeSlot(key, ym)} className={cls} value={current} disabled={readOnly}
-                                    title={duplicateKeys.has(key) ? "Duplicidade: escalado mais de uma vez neste dia" : medClash ? occupant!.message : occupant?.color === "blue" ? occupant.message
+                                  <select key={key} aria-label={describeSlot(key, ym)} className={cls} value={current} disabled={readOnly} data-slot={key} data-date={`${ym}-${pad(day)}`}
+                                    title={occupant && occupant.color !== "green" ? occupant.message
                                       : roleOf({ dow, si, ri }).type === "STUDY" ? choices.find((c) => c.value === current)?.label : undefined}
                                     onChange={(e) => {
                                       if (e.target.value === TYPE_THEME) setTyping({ key, text: typedThemeText(current) ?? "" });
@@ -602,6 +637,14 @@ export function ScalesClient() {
                                 ) : null;
                                 // Estudo escolhido: a referência da Biblioteca aparece logo abaixo (ex.: ESE Cap. X — itens 1 a 4).
                                 const reference = choices.find((c) => c.value === current)?.reference;
+                                if (clash) return (
+                                  <div key={key}>
+                                    <div className="slot-with-pin">{select}{pin}{remove}</div>
+                                    {otherPlaces(key).map((o) => (
+                                      <button key={o.id} type="button" className="slot-clash no-print" onClick={() => goTo(o.target)}>⚠ também em {o.label} ➜</button>
+                                    ))}
+                                  </div>
+                                );
                                 if (!reference) return <div className="slot-with-pin" key={key}>{select}{pin}{remove}</div>;
                                 return (
                                   <div key={key}>

@@ -4,9 +4,9 @@ import { appendAudit } from "@/lib/audit";
 import { assertSameOrigin } from "@/lib/csrf";
 import { transaction } from "@/lib/db";
 import { AppError, errorResponse } from "@/lib/errors";
-import { insertSlots, loadFixed, loadMedOutside, loadRecess, loadScale, loadScaleOptions, lockScales, pruneAuthorizations, requireDoutrina } from "@/lib/doutrina-data";
+import { insertSlots, loadFixed, loadRecess, loadScale, loadScaleOptions, lockScales, pruneAuthorizations, requireDoutrina } from "@/lib/doutrina-data";
 import {
-  TEMPLATES, isValidMonth, isWeeklyMed, monthDays, parseFixedKey, parseSlotKey, medInWeek, recessSet, slotKey, supersededFixed, validateFixed, validateSlotValue
+  TEMPLATES, isValidMonth, monthDays, parseFixedKey, parseSlotKey, recessSet, slotKey, supersededFixed, validateFixed, validateSlotValue
 } from "@/lib/doutrina-scale";
 
 /** `month`: escala aberta na tela; o fixo já entra em todas as semanas dela. */
@@ -56,11 +56,9 @@ export async function POST(request: Request) {
       const applied: number[] = [];
       const busyDays: number[] = [];
       const movedDays: number[] = [];
-      const medDays: number[] = [];
       const recessDays: number[] = [];
       if (input.month && scale?.month && scale.month.status !== "deleted") {
         const value = `w:${worker!.id}`;
-        const outside = isWeeklyMed(pattern) ? await loadMedOutside(input.month, client) : [];
         const recess = recessSet(input.month, await loadRecess(input.month, client));
         const current = new Map(scale.assignments);
         const regular: [string, string][] = [];
@@ -79,11 +77,6 @@ export async function POST(request: Request) {
           }
           if (validateSlotValue(parseSlotKey(target)!, value, { ...options, assignments: current })) {
             busyDays.push(day);
-            continue;
-          }
-          // RN-ESC-001: já está na outra Mediúnica (quarta/sexta) dessa semana — o fixo não tira de lá, fica de fora (autorização é só data a data).
-          if (isWeeklyMed(pattern) && medInWeek(input.month, parseSlotKey(target)!, worker!.id, { assignments: current, outside })) {
-            medDays.push(day);
             continue;
           }
           const elsewhere = [...current.keys()].filter((k) => current.get(k) === value && k !== target && k.startsWith(`${pattern.dow}|`) && k.split("|")[3] === String(day));
@@ -117,10 +110,10 @@ export async function POST(request: Request) {
       }
       await appendAudit(actor, {
         category: before ? "Edição" : "Inclusão", action: "Trabalhador marcado como fixo na escala", ...audit, entityId: inserted.rows[0].id,
-        details: `${worker!.name} · ${section.n} → ${label}${applied.length ? ` · aplicado em ${input.month}: dias ${applied.join(", ")}` : ""}${movedDays.length ? ` · retirado de outra atividade nos dias ${movedDays.join(", ")}` : ""}${medDays.length ? ` · fora dos dias ${medDays.join(", ")} (já está na outra Mediúnica da semana)` : ""}${superseded.length ? ` · deixou de ser fixo em ${superseded.map((r) => r.section_name).join(", ")}` : ""}`,
+        details: `${worker!.name} · ${section.n} → ${label}${applied.length ? ` · aplicado em ${input.month}: dias ${applied.join(", ")}` : ""}${movedDays.length ? ` · retirado de outra atividade nos dias ${movedDays.join(", ")}` : ""}${superseded.length ? ` · deixou de ser fixo em ${superseded.map((r) => r.section_name).join(", ")}` : ""}`,
         before: before ? { worker: before.worker_name } : null, after: { worker: worker!.name }
       }, client);
-      return { id: inserted.rows[0].id, applied: applied.length, busyDays, movedDays, medDays, recessDays, replaced: superseded.map((r) => r.section_name) };
+      return { id: inserted.rows[0].id, applied: applied.length, busyDays, movedDays, recessDays, replaced: superseded.map((r) => r.section_name) };
     });
     return Response.json(result, { status: 201 });
   } catch (error) {

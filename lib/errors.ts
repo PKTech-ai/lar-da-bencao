@@ -61,7 +61,7 @@ export function failureMessage(error: unknown): string {
   return "A operação falhou. Tente de novo.";
 }
 
-/** Regra de negócio barrada pelo próprio banco (ex.: escala — supabase/migrations/202612241200_mediunica_semana.sql). */
+/** Regra de negócio barrada pelo próprio banco (código LB409). */
 const isDatabaseRule = (error: unknown) => Boolean(error && typeof error === "object" && "code" in error && error.code === "LB409");
 
 export function errorResponse(error: unknown) {
