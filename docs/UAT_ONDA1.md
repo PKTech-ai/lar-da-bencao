@@ -39,7 +39,7 @@ Executar **em ambiente local com dados sintéticos** (ou importação de demonst
 - [ ] Palestrantes externos: cadastrar, editar, inativar (some das opções da escala)
 - [ ] Biblioteca: pasta, subpasta, estudo com PDF, download por trabalhador da Doutrina, retirar/restaurar
 - [ ] Escala: gerar mês; conferir; criar duplicidade manual → conferência aponta; aprovar bloqueado com pendência; corrigir; aprovar; publicar
-- [ ] Psicofônico: sistema impede quarta e sexta da mesma semana
+- [ ] Mediúnica (dirigente, passista e psicofônico): sistema impede quarta e sexta da mesma semana, salvo autorização da Doutrina com motivo
 - [ ] Adicional de passista (Grupo do Passe), recepcionista e psicofônico; remover adicional
 - [ ] Imprimir folha e mês consolidado (responsável, contato e citação)
 - [ ] Gerar novamente e excluir escala (frequência preservada)

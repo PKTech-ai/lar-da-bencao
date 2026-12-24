@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import type { Actor } from "@/lib/auth";
 import { isValidAttendanceCell } from "@/lib/doutrina-attendance";
-import { insertSlots, loadPsychOutside, lockScales } from "@/lib/doutrina-data";
+import { insertSlots, loadMedOutside, lockScales } from "@/lib/doutrina-data";
 import { FREE_THEME, parseSlotKey, slotAvailability } from "@/lib/doutrina-scale";
 import { groupNames, isClassSunday } from "@/lib/education";
 import type { ImportPlan } from "@/lib/legacy/v215";
@@ -202,9 +202,9 @@ export async function applyPlan(client: PoolClient, importId: string, plan: Impo
     if (!created.rows[0]) { tally("scale_month", false); continue; }
     const slots: [string, string][] = [];
     const edited: [string, string][] = [];
-    // Regras de hoje valem para o que vem do sistema antigo: duas funções na mesma data ou psicofônico na quarta e na
+    // Regras de hoje valem para o que vem do sistema antigo: duas funções na mesma data ou Mediúnica na quarta e na
     // sexta da mesma semana (RN-ESC-001, inclusive com meses já gravados) — a posição entra vazia, com aviso.
-    const outside = await loadPsychOutside(s.month, client);
+    const outside = await loadMedOutside(s.month, client);
     const kept = new Map<string, string>();
     for (const [slot, value, wasEdited] of s.slots) {
       if (!parseSlotKey(slot)) { unmapped += 1; continue; }
@@ -227,7 +227,7 @@ export async function applyPlan(client: PoolClient, importId: string, plan: Impo
     tally("scale_month", true);
   }
   if (unmapped) warnings.push(`${unmapped} posição(ões) de escala ficaram vazias (trabalhador, palestrante ou estudo não encontrado).`);
-  if (dropped) warnings.push(`${dropped} posição(ões) de escala ficaram vazias: a pessoa já estava em outra função na mesma data ou como psicofônico na outra reunião (quarta/sexta) da semana.`);
+  if (dropped) warnings.push(`${dropped} posição(ões) de escala ficaram vazias: a pessoa já estava em outra função na mesma data ou na outra reunião mediúnica (quarta/sexta) da semana.`);
 
   if (plan.doctrine_phone) {
     await client.query(

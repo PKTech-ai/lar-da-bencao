@@ -1,7 +1,7 @@
 import type { Actor } from "@/lib/auth";
 import { query } from "@/lib/db";
 import { countsInTotal } from "@/lib/doutrina-attendance";
-import { loadPsychOutside, loadRecess, loadScale, loadScaleOptions, reviewScale } from "@/lib/doutrina-data";
+import { loadAuthorizations, loadMedOutside, loadRecess, loadScale, loadScaleOptions, reviewScale } from "@/lib/doutrina-data";
 import { parseSlotKey, recessSet, scaleStatusLabel } from "@/lib/doutrina-scale";
 import { isFlagEnabled } from "@/lib/feature-flags";
 import { cashboxData } from "@/lib/ingressos/caixa";
@@ -167,7 +167,7 @@ export async function painelAssistencia(): Promise<Painel> {
 
 export async function painelDoutrina(): Promise<Painel> {
   const ym = currentMonth();
-  const [numbers, trend, scale, options, outside, recessDays] = await Promise.all([
+  const [numbers, trend, scale, options, outside, recessDays, authorizations] = await Promise.all([
     query<{ workers: number; pending: number }>(
       `select (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'active') as workers,
               (select count(*)::int from app.workers w join app.worker_departments d on d.worker_id = w.id and d.department_key = 'doutrina' where w.status = 'pending') as pending`),
@@ -179,8 +179,9 @@ export async function painelDoutrina(): Promise<Painel> {
         order by m.month`),
     loadScale(ym),
     loadScaleOptions(),
-    loadPsychOutside(ym),
-    loadRecess(ym)
+    loadMedOutside(ym),
+    loadRecess(ym),
+    loadAuthorizations(ym)
   ]);
   const n = numbers.rows[0];
   const participations = new Map<string, number>();
@@ -192,7 +193,7 @@ export async function painelDoutrina(): Promise<Painel> {
   // Dia de recesso não tem vaga a preencher.
   const recess = recessSet(ym, recessDays);
   const empty = active ? [...scale.assignments].filter(([key, v]) => !v && !recess.has(parseSlotKey(key)?.day ?? 0)).length : 0;
-  const review = active ? reviewScale(scale.assignments, options, ym, outside) : null;
+  const review = active ? reviewScale(scale.assignments, options, ym, outside, authorizations) : null;
   const conflicts = review ? review.conflicts.length + review.invalid.length : 0;
   return {
     kpis: [

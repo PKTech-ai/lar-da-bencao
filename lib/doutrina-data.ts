@@ -6,8 +6,8 @@ import { AppError } from "@/lib/errors";
 import { requireFlag } from "@/lib/feature-flags";
 import { assertModule, hasModule } from "@/lib/permissions";
 import {
-  findConflicts, isWeeklyPsych, monthWeekRange, parseSlotKey, roleOf, slotDate, validateSlotValue,
-  type PsychBooking, type RecessDay, type ScaleSpeaker, type ScaleStatus, type ScaleStudy, type ScaleWorker
+  authorizedWeeks, findConflicts, isWeeklyMed, monthWeekRange, parseSlotKey, roleOf, slotDate, validateSlotValue,
+  type MedAuthorization, type MedBooking, type RecessDay, type ScaleSpeaker, type ScaleStatus, type ScaleStudy, type ScaleWorker
 } from "@/lib/doutrina-scale";
 
 type Db = Pick<PoolClient, "query">;
@@ -105,8 +105,8 @@ export async function lockScales(db: Db) {
   await db.query("select pg_advisory_xact_lock(hashtext('escala:doutrina'))");
 }
 
-/** Psicofônicos de quarta e sexta dos outros meses nas semanas que viram o mês (RN-ESC-001). */
-export async function loadPsychOutside(ym: string, db: Db = pool): Promise<PsychBooking[]> {
+/** Escalados na Mediúnica de quarta e sexta dos outros meses nas semanas que viram o mês (RN-ESC-001). */
+export async function loadMedOutside(ym: string, db: Db = pool): Promise<MedBooking[]> {
   const { from, to } = monthWeekRange(ym);
   const [year, month] = ym.split("-").map(Number);
   const rows = await db.query<{ date: string; worker_id: string; slot_key: string }>(
@@ -118,8 +118,52 @@ export async function loadPsychOutside(ym: string, db: Db = pool): Promise<Psych
   );
   return rows.rows.flatMap((r) => {
     const slot = parseSlotKey(r.slot_key);
-    return slot && isWeeklyPsych(slot) ? [{ date: r.date, workerId: r.worker_id }] : [];
+    return slot && isWeeklyMed(slot) ? [{ date: r.date, workerId: r.worker_id, role: roleOf(slot).label }] : [];
   });
+}
+
+/** Autorizações da Doutrina para a Mediúnica de quarta e sexta na mesma semana, nas semanas que tocam o mês. */
+export async function loadAuthorizations(ym: string, db: Db = pool): Promise<MedAuthorization[]> {
+  const { from, to } = monthWeekRange(ym);
+  const rows = await db.query<MedAuthorization>(
+    `select a.worker_id, to_char(a.week_start, 'YYYY-MM-DD') as week, a.reason, u.full_name as authorized_by, a.authorized_at
+       from app.scale_week_authorizations a join app.users u on u.id = a.authorized_by
+      where a.department_key = 'doutrina' and a.week_start between $1::date and $2::date order by a.week_start`,
+    [from, to]
+  );
+  return rows.rows;
+}
+
+/** Quem autoriza: o Administrador e quem tem a Coordenação da Doutrina (não basta poder alterar a escala). */
+export async function canAuthorizeWeek(actor: Pick<Actor, "id" | "role">, db: Db = pool) {
+  if (actor.role === "administrador") return true;
+  const found = await db.query(
+    "select 1 from app.user_departments ud where ud.user_id = $1 and ud.department_key = 'doutrina' and ud.access_level = 'coordenacao'", [actor.id]);
+  return found.rows.length > 0;
+}
+
+export async function saveAuthorization(db: Db, workerId: string, week: string, reason: string, actorId: string) {
+  await db.query(
+    `insert into app.scale_week_authorizations (worker_id, week_start, reason, authorized_by) values ($1, $2::date, $3, $4)
+     on conflict (department_key, worker_id, week_start) do update
+       set reason = excluded.reason, authorized_by = excluded.authorized_by, authorized_at = now()`,
+    [workerId, week, reason, actorId]
+  );
+}
+
+/**
+ * Apaga a autorização de quem já não está nas duas reuniões da semana: para voltar, precisa de autorização nova.
+ * Chame no fim de toda gravação que muda a escala.
+ */
+export async function pruneAuthorizations(db: Db) {
+  await db.query(
+    `delete from app.scale_week_authorizations x
+      where x.department_key = 'doutrina' and (
+        select count(distinct a.work_date) from app.scale_assignments a join app.scale_months m on m.id = a.scale_month_id
+         where m.department_key = 'doutrina' and m.status <> 'deleted' and a.worker_id = x.worker_id
+           and a.role_label like 'MEDIÚNICA → %' and extract(isodow from a.work_date) in (3, 5)
+           and a.work_date between x.week_start and x.week_start + 6) < 2`
+  );
 }
 
 /** Dias sem escala do mês: recesso ou evento da casa (ninguém é escalado). */
@@ -132,10 +176,10 @@ export async function loadRecess(ym: string, db: Db = pool): Promise<RecessDay[]
   return rows.rows.map((r) => ({ date: r.date, kind: r.kind }));
 }
 
-/** Conflitos (mesma data e psicofônico na quarta e na sexta da semana) + posições que deixaram de ser válidas (ex.: trabalhador afastado). */
+/** Conflitos (mesma data e Mediúnica na quarta e na sexta da semana sem autorização) + posições que deixaram de ser válidas (ex.: trabalhador afastado). */
 export function reviewScale(assignments: ReadonlyMap<string, string>, options: Awaited<ReturnType<typeof loadScaleOptions>>,
-  ym: string, outside: readonly PsychBooking[] = []) {
-  const conflicts = findConflicts(assignments, ym, outside);
+  ym: string, outside: readonly MedBooking[], authorizations: readonly MedAuthorization[]) {
+  const conflicts = findConflicts(assignments, ym, outside, authorizedWeeks(authorizations));
   const invalid: { key: string; message: string }[] = [];
   for (const [key, value] of assignments) {
     const slot = parseSlotKey(key);

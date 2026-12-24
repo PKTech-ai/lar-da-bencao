@@ -8,7 +8,7 @@ import { loadCultoMonth } from "@/lib/culto-data";
 import { loadRecess, loadScale } from "@/lib/doutrina-data";
 import { CULTO_HOURS } from "@/lib/doutrina-extras";
 import { brDate } from "@/lib/monthly-saturdays";
-import { DAY_HOURS, DAY_NAME, DOW_ORDER, RECESS_KINDS, TEMPLATES, isValidMonth, monthDays, recessKinds, rowOrder, scaleStatusLabel, themeLabel } from "@/lib/doutrina-scale";
+import { DAY_HOURS, DAY_NAME, DOW_ORDER, MED_SHEET_NAME, RECESS_KINDS, TEMPLATES, isValidMonth, isWeeklyMed, medSheetBlocks, monthDays, pairedMeetingLabel, shortDate, recessKinds, rowOrder, scaleStatusLabel, themeLabel } from "@/lib/doutrina-scale";
 import { requireModulePage } from "@/lib/page-auth";
 import { SharePdfButton } from "./share-pdf-button";
 import { SheetFit } from "./sheet-fit";
@@ -68,11 +68,13 @@ const PRINT_CSS = `
 }
 `;
 
-export default async function PrintScalePage({ searchParams }: { searchParams: Promise<{ month?: string; dow?: string }> }) {
+export default async function PrintScalePage({ searchParams }: { searchParams: Promise<{ month?: string; dow?: string; folha?: string }> }) {
   const actor = await requireModulePage("module_doutrina", { department: "doutrina", module: "escalas" });
   const params = await searchParams;
   const ym = params.month ?? "";
   if (!isValidMonth(ym)) notFound();
+  // Folha única da Mediúnica: segunda, quarta e sexta juntas, com uma coluna por semana.
+  const medSheet = params.folha === "mediunica";
   const dows = params.dow !== undefined ? [Number(params.dow)].filter((d) => TEMPLATES[d]) : [...DOW_ORDER];
   if (!dows.length) notFound();
   const scale = await loadScale(ym);
@@ -100,14 +102,14 @@ export default async function PrintScalePage({ searchParams }: { searchParams: P
   // Referência do estudo como na Biblioteca de Estudos (ex.: ESE Cap. X — itens 1 a 4), abaixo do roteiro.
   const reference = new Map(names.rows.flatMap((row) => (row.reference ? [[row.ref, row.reference] as const] : [])));
   await appendAudit(actor, {
-    category: "Impressão", action: dows.length > 1 ? "Impressão da escala mensal consolidada" : "Impressão de folha da escala",
-    module: "Doutrina", section: "Escala mensal", entityType: "scale_month", entityId: scale.month.id, details: `${ym}${dows.length === 1 ? ` · ${DAY_NAME[dows[0]]}` : ""}`
+    category: "Impressão", action: !medSheet && dows.length > 1 ? "Impressão da escala mensal consolidada" : "Impressão de folha da escala",
+    module: "Doutrina", section: "Escala mensal", entityType: "scale_month", entityId: scale.month.id, details: `${ym}${medSheet ? ` · ${MED_SHEET_NAME}` : dows.length === 1 ? ` · ${DAY_NAME[dows[0]]}` : ""}`
   });
   const monthName = new Date(`${ym}-01T12:00:00Z`).toLocaleDateString("pt-BR", { month: "long", year: "numeric", timeZone: "UTC" });
   const monthLabel = monthName.toUpperCase();
   // Nome do PDF como aparece no WhatsApp: "Escala Quarta-feira - Dezembro de 2026.pdf" ou "Escala Doutrina - …" (mês todo).
   const titleCase = (text: string) => text.toLowerCase().replace(/(^|\s)(\p{L})/gu, (_, sep: string, ch: string) => sep + ch.toUpperCase()).replace(/ De /g, " de ");
-  const pdfName = `Escala ${dows.length === 1 ? titleCase(DAY_NAME[dows[0]]) : "Doutrina"} - ${titleCase(monthName)}.pdf`;
+  const pdfName = `Escala ${medSheet ? "Mediúnica" : dows.length === 1 ? titleCase(DAY_NAME[dows[0]]) : "Doutrina"} - ${titleCase(monthName)}.pdf`;
   const footer = (
     <div className="sp-foot">
       <p>Responsável: {coordinators.join(" / ") || "Não informado"} · Contato: {contact.rows[0]?.phone || "Não informado"}</p>
@@ -124,31 +126,44 @@ export default async function PrintScalePage({ searchParams }: { searchParams: P
       <div className="scale-print">
         <style>{PRINT_CSS}</style>
         <SheetFit />
-        {dows.map((dow) => {
-          const days = monthDays(ym, dow);
-          if (!days.length) return null;
+        {(medSheet ? ["med" as const] : dows).map((sheet) => {
+          const tables = sheet === "med"
+            ? medSheetBlocks(ym).map((b) => ({
+              dow: b.dow, si: b.si, title: `MEDIÚNICA — ${DAY_NAME[b.dow]} · ${DAY_HOURS[b.dow]}`,
+              cols: b.dates.map((d) => ({ key: d.date, day: d.day, inMonth: d.inMonth, label: d.inMonth ? String(d.day).padStart(2, "0") : shortDate(d.date), note: "" }))
+            }))
+            : TEMPLATES[sheet].map((section, si) => ({
+              dow: sheet, si, title: section.n,
+              cols: monthDays(ym, sheet).map((day) => ({
+                key: String(day), day, inMonth: true, label: String(day).padStart(2, "0"),
+                note: isWeeklyMed({ dow: sheet, si, ri: 0 }) ? pairedMeetingLabel(ym, sheet, day) : ""
+              }))
+            }));
+          if (!tables[0].cols.length) return null;
           // Cada seção (título + tabela) é um bloco que nunca se divide entre folhas; o rodapé vai junto do último bloco.
-          const blocks = TEMPLATES[dow].map((section, si) => {
+          const blocks = tables.map(({ dow, si, title, cols }) => {
+            const section = TEMPLATES[dow][si];
             const order = rowOrder(section);
             return (
-              <div key={section.n + si}>
-                <h3>{section.n}</h3>
+              <div key={`${dow}|${si}`}>
+                <h3>{title}</h3>
                 <table data-grid>
-                  <colgroup><col className="sp-label" />{days.map((day) => <col key={day} />)}</colgroup>
-                  <thead><tr><th>DIAS</th>{days.map((day) => <th key={day}>{String(day).padStart(2, "0")}</th>)}</tr></thead>
+                  <colgroup><col className="sp-label" />{cols.map((c) => <col key={c.key} />)}</colgroup>
+                  <thead><tr><th>DIAS</th>{cols.map((c) => <th key={c.key}>{c.label}{c.note ? <div className="sp-ref">{c.note}</div> : null}</th>)}</tr></thead>
                   <tbody>
                     {order.map((ri, shown) => { const [rowLabel] = section.r[ri]; return (
                       <tr key={rowLabel + ri}>
                         <td>{rowLabel}</td>
-                        {days.map((day) => {
+                        {cols.map(({ key: col, day, inMonth }) => {
+                          if (!inMonth) return shown ? null : <td key={col} rowSpan={order.length} className="sp-ref">na escala do outro mês</td>;
                           const closed = recess.get(day);
-                          if (closed) return shown ? null : <td key={day} rowSpan={order.length} className="sp-recess">{RECESS_KINDS[closed].sheet}</td>;
+                          if (closed) return shown ? null : <td key={col} rowSpan={order.length} className="sp-recess">{RECESS_KINDS[closed].sheet}</td>;
                           const prefix = `${dow}|${si}|${ri}|${day}|`;
                           const values = [...scale.assignments].filter(([k]) => k.startsWith(prefix))
                             .sort(([a], [b]) => Number(a.split("|")[4]) - Number(b.split("|")[4]))
                             .map(([, v]) => ({ text: v ? label.get(v) ?? themeLabel(v) ?? "—" : "—", reference: reference.get(v) }));
                           return (
-                            <td key={day}>
+                            <td key={col}>
                               {values.map((v, i) => <div key={i}>{v.text}{v.reference ? <div className="sp-ref">{v.reference}</div> : null}</div>)}
                             </td>
                           );
@@ -160,7 +175,7 @@ export default async function PrintScalePage({ searchParams }: { searchParams: P
               </div>
             );
           });
-          if (dow === 6) blocks.push(
+          if (sheet === 6) blocks.push(
             <div key="culto">
               <h3>CULTO NO LAR DOS TRABALHADORES — PENÚLTIMO SÁBADO · HORÁRIO: {CULTO_HOURS.toUpperCase()}</h3>
               <table data-grid>
@@ -178,12 +193,12 @@ export default async function PrintScalePage({ searchParams }: { searchParams: P
             </div>
           );
           return (
-            <section key={dow} className="sp-day">
+            <section key={sheet} className="sp-day">
               {/* O cabeçalho é um grupo de cabeçalho de tabela: o navegador o repete no alto de cada folha do mesmo dia. */}
               <div className="sp-frame">
                 <div className="sp-head"><div className="sp-row"><div className="sp-cell">
                   <div className="sp-title">CENTRO ESPÍRITA FILANTRÓPICO LAR DA BÊNÇÃO</div>
-                  <div className="sp-sub">ESCALA DE TRABALHADORES — {DAY_NAME[dow]} — {monthLabel}<br />HORÁRIO: {DAY_HOURS[dow]}</div>
+                  <div className="sp-sub">ESCALA DE TRABALHADORES — {sheet === "med" ? MED_SHEET_NAME : DAY_NAME[sheet]} — {monthLabel}<br />{sheet === "med" ? "CADA COLUNA É UMA SEMANA" : `HORÁRIO: ${DAY_HOURS[sheet]}`}</div>
                 </div></div></div>
                 <div className="sp-body">
                   {blocks.map((block, i) => (

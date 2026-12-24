@@ -6,11 +6,11 @@ import { loadCultoMonth } from "@/lib/culto-data";
 import { transaction } from "@/lib/db";
 import { AppError, errorResponse } from "@/lib/errors";
 import {
-  assertMonthVersion, canEditDoutrina, insertSlots, loadFixed, loadPsychOutside, loadRecess, loadScale, loadScaleOptions, lockScales, requireDoutrina, reviewScale
+  assertMonthVersion, canAuthorizeWeek, canEditDoutrina, insertSlots, loadAuthorizations, loadFixed, loadMedOutside, loadRecess, loadScale, loadScaleOptions, lockScales, pruneAuthorizations, requireDoutrina, reviewScale, saveAuthorization
 } from "@/lib/doutrina-data";
 import {
-  RECESS_KINDS, THEME_MAX, buildScale, canAddExtra, isExtraPosition, isValidMonth, isWeeklyPsych, monthDays, parseFixedKey, parseSlotKey, recessKinds, recessSet, roleOf,
-  scaleStatusLabel, slotAvailability, slotKey, studySequence, validateFixed, validateSlotChoice, type RecessDay, type ScaleStatus
+  RECESS_KINDS, THEME_MAX, authorizedWeeks, buildScale, canAddExtra, isExtraPosition, isValidMonth, isWeeklyMed, monthDays, parseFixedKey, parseSlotKey, recessKinds, recessSet, roleOf,
+  scaleStatusLabel, slotAvailability, slotKey, studySequence, validateFixed, validateSlotChoice, weekStart, slotDate, type RecessDay, type ScaleStatus
 } from "@/lib/doutrina-scale";
 
 const monthSchema = z.string().refine(isValidMonth, "Mês inválido.");
@@ -26,7 +26,9 @@ const slotSchema = z.object({
   value: z.string().max(THEME_MAX + 10),
   version: z.number().int().positive(),
   /** Posição adicional: o trabalhador escolhido segue para as semanas seguintes do mês. */
-  series: z.boolean().optional()
+  series: z.boolean().optional(),
+  /** Motivo da autorização da Doutrina para a Mediúnica de quarta e sexta na mesma semana (só a coordenação). */
+  authorize: z.string().trim().min(3, "Escreva o motivo da autorização (mínimo de 3 letras).").max(200, "O motivo pode ter até 200 letras.").optional()
 });
 const extraSchema = z.object({
   month: monthSchema,
@@ -52,11 +54,12 @@ export async function GET(request: Request) {
     const actor = await requireActor();
     await requireDoutrina(actor, "read", "escalas");
     const ym = monthSchema.parse(new URL(request.url).searchParams.get("month"));
-    const [scale, options, canEdit, fixed, outside, recess, culto, cultoEdit] = await Promise.all([
-      loadScale(ym), loadScaleOptions(), canEditDoutrina(actor, "escalas"), loadFixed(), loadPsychOutside(ym), loadRecess(ym),
-      loadCultoMonth(ym), canEditDoutrina(actor, "culto-lar")
+    const [scale, options, canEdit, fixed, outside, recess, culto, cultoEdit, authorizations, canAuthorize] = await Promise.all([
+      loadScale(ym), loadScaleOptions(), canEditDoutrina(actor, "escalas"), loadFixed(), loadMedOutside(ym), loadRecess(ym),
+      loadCultoMonth(ym), canEditDoutrina(actor, "culto-lar"),
+      loadAuthorizations(ym), canAuthorizeWeek(actor)
     ]);
-    const review = scale.month?.reviewed ? reviewScale(scale.assignments, options, ym, outside) : null;
+    const review = scale.month?.reviewed ? reviewScale(scale.assignments, options, ym, outside, authorizations) : null;
     return Response.json({
       month: scale.month ? { ...scale.month, statusLabel: scaleStatusLabel[scale.month.status] } : null,
       assignments: Object.fromEntries(scale.assignments),
@@ -66,8 +69,11 @@ export async function GET(request: Request) {
       options,
       canEdit,
       fixed,
-      /** Psicofônicos de quarta e sexta dos meses vizinhos nas semanas que viram o mês (RN-ESC-001). */
+      /** Escalados na Mediúnica de quarta e sexta dos meses vizinhos nas semanas que viram o mês (RN-ESC-001). */
       outside,
+      /** Autorizações da Doutrina para quarta e sexta na mesma semana, e se a pessoa logada pode autorizar. */
+      authorizations,
+      canAuthorize: canEdit && canAuthorize,
       /** Dias sem escala do mês (recesso ou evento da casa), com o tipo. */
       recess,
       /** Culto no Lar do mês (penúltimo sábado, 19:30 às 20:30), na folha de sábado; quem tem Alterar em Culto no Lar escolhe Dirigente e Expositor. */
@@ -115,18 +121,18 @@ export async function POST(request: Request) {
           if (pattern && !validateFixed(pattern, worker, fixed)) fixed.set(row.key, row.worker_id);
           else skipped.push(`${row.worker_name} (${row.section_name} → ${row.role_label})`);
         }
-        // Psicofônicos de quarta/sexta dos meses vizinhos contam na semana que vira o mês (RN-ESC-001).
-        const outside = await loadPsychOutside(input.month, client);
+        // Mediúnica de quarta/sexta dos meses vizinhos contam na semana que vira o mês (RN-ESC-001).
+        const outside = await loadMedOutside(input.month, client);
         // Recesso: as posições ficam vazias e ninguém é escalado nesses dias.
         const recess = recessSet(input.month, await loadRecess(input.month, client));
         const generated = buildScale(input.month, options.workers, options.speakers, options.studies, fixed, outside, recess);
-        // Fixo que ficou de fora num dia por já ser psicofônico na outra reunião da semana.
-        const psychSkipped: string[] = [];
+        // Fixo que ficou de fora num dia por já estar na Mediúnica da outra reunião da semana.
+        const medSkipped: string[] = [];
         for (const row of fixedRows) {
           const pattern = fixed.has(row.key) ? parseFixedKey(row.key) : null;
           if (!pattern) continue;
           const days = monthDays(input.month, pattern.dow).filter((day) => !recess.has(day) && generated.get(slotKey({ ...pattern, day })) !== `w:${row.worker_id}`);
-          if (days.length) psychSkipped.push(`${row.worker_name} (dia ${days.map((d) => String(d).padStart(2, "0")).join(", ")})`);
+          if (days.length) medSkipped.push(`${row.worker_name} (dia ${days.map((d) => String(d).padStart(2, "0")).join(", ")})`);
         }
         const saved = await client.query<{ id: string }>(
           `insert into app.scale_months (department_key, year, month, status, reviewed, generated_at, created_by, updated_by)
@@ -143,14 +149,15 @@ export async function POST(request: Request) {
         const slots = [...generated];
         await insertSlots(client, monthId, input.month, slots.filter(([key]) => !isExtraPosition(parseSlotKey(key)!)));
         await insertSlots(client, monthId, input.month, slots.filter(([key]) => isExtraPosition(parseSlotKey(key)!)), { extra: true });
+        await pruneAuthorizations(client);
         const missing = [...generated].filter(([key, value]) => !value && !recess.has(parseSlotKey(key)!.day)).length;
         await appendAudit(author, {
           category: removed.rowCount ? "Edição" : "Inclusão",
           action: removed.rowCount ? "Exclusão e nova geração de escala" : "Geração de escala",
           ...audit("Escala mensal"), entityId: monthId,
-          details: `${input.month}: ${removed.rowCount ?? 0} removida(s) · ${generated.size} gerada(s) · ${missing} vaga(s) pendente(s) · ${fixed.size} fixo(s)${skipped.length ? ` · fixos ignorados: ${skipped.join("; ")}` : ""}${psychSkipped.length ? ` · fixos fora por já serem psicofônicos na outra reunião da semana: ${psychSkipped.join("; ")}` : ""}`
+          details: `${input.month}: ${removed.rowCount ?? 0} removida(s) · ${generated.size} gerada(s) · ${missing} vaga(s) pendente(s) · ${fixed.size} fixo(s)${skipped.length ? ` · fixos ignorados: ${skipped.join("; ")}` : ""}${medSkipped.length ? ` · fixos fora por já estarem na outra Mediúnica da semana: ${medSkipped.join("; ")}` : ""}`
         }, client);
-        return { removed: removed.rowCount ?? 0, added: generated.size, missing, fixed: fixed.size, skipped, psychSkipped, recess: recess.size };
+        return { removed: removed.rowCount ?? 0, added: generated.size, missing, fixed: fixed.size, skipped, medSkipped, recess: recess.size };
       }
 
       if (!current) throw new AppError("Não há escala ativa neste mês. Gere a escala primeiro.", 404, "SCALE_NOT_FOUND");
@@ -162,6 +169,7 @@ export async function POST(request: Request) {
              updated_by=$2, updated_at=now(), version=version+1 where id=$1`,
           [current.id, author.id]
         );
+        await pruneAuthorizations(client);
         await appendAudit(author, {
           category: "Exclusão", action: "Exclusão de escala", ...audit("Escala mensal"), entityId: current.id,
           details: `${input.month}: ${removed.rowCount ?? 0} posição(ões) removida(s). Frequências continuam registradas.`
@@ -169,15 +177,19 @@ export async function POST(request: Request) {
         return { removed: removed.rowCount ?? 0 };
       }
 
+      const review = reviewScale(scale.assignments, await loadScaleOptions(client), input.month, await loadMedOutside(input.month, client),
+        await loadAuthorizations(input.month, client));
+      const issues = review.conflicts.length + review.invalid.length;
+
       if (input.action === "publish") {
         if (current.status !== "approved") throw new AppError("Aprove a escala antes de publicar.", 409, "NOT_APPROVED");
+        // A escala de um mês vizinho pode ter mudado depois da aprovação.
+        if (issues) throw new AppError("A escala tem pendências. Use “Conferir”, corrija e aprove de novo antes de publicar.", 409, "PENDING_ISSUES");
         await setStatus("published", true, ", published_at=now()");
         await appendAudit(author, { category: "Edição", action: "Publicação de escala", ...audit("Escala mensal"), entityId: current.id, details: input.month }, client);
         return { status: "published" };
       }
 
-      const review = reviewScale(scale.assignments, await loadScaleOptions(client), input.month, await loadPsychOutside(input.month, client));
-      const issues = review.conflicts.length + review.invalid.length;
       if (input.action === "check" || issues) {
         await setStatus(issues ? "pending_issues" : "checked", true);
         await appendAudit(author, {
@@ -222,15 +234,30 @@ export async function PATCH(request: Request) {
       const recess = recessSet(input.month, closed);
       if (input.value && recess.has(slot.day)) throw recessError(input.month, slot.day, closed);
       const options = await loadScaleOptions(client);
-      const outside = await loadPsychOutside(input.month, client);
-      // Ninguém em duas funções na mesma data; psicofônico só numa das reuniões (quarta ou sexta) da semana.
-      const problem = validateSlotChoice(input.month, slot, input.value, { ...options, assignments: scale.assignments, outside });
+      const outside = await loadMedOutside(input.month, client);
+      // Autorização da Doutrina: gravada antes da posição, porque o banco confere na hora.
+      const workerId = input.value.startsWith("w:") ? input.value.slice(2) : null;
+      const authorizations = await loadAuthorizations(input.month, client);
+      const authorized = new Set(authorizedWeeks(authorizations));
+      let authorizedNow = "";
+      if (input.authorize) {
+        if (!workerId || !slotAvailability(input.month, slot, workerId, { assignments: scale.assignments, outside, authorized }).needsAuthorization) {
+          throw new AppError("Esta escolha não precisa de autorização da Doutrina.", 409, "NOT_NEEDED");
+        }
+        if (!(await canAuthorizeWeek(actor, client))) throw new AppError("Só a coordenação da Doutrina ou o Administrador pode autorizar.", 403, "FORBIDDEN");
+        const week = weekStart(slotDate(input.month, slot.day));
+        authorized.add(`${workerId}|${week}`);
+        authorizedNow = `${options.workers.find((w) => w.id === workerId)?.name ?? "Trabalhador"} — ${input.authorize}`;
+      }
+      // Ninguém em duas funções na mesma data; Mediúnica só numa das reuniões (quarta ou sexta) da semana, salvo autorização.
+      const problem = validateSlotChoice(input.month, slot, input.value, { ...options, assignments: scale.assignments, outside, authorized });
       if (problem) throw new AppError(problem, 409, "SLOT_INVALID");
+      if (input.authorize) await saveAuthorization(client, workerId!, weekStart(slotDate(input.month, slot.day)), input.authorize, actor.id);
       const before = scale.assignments.get(input.key);
       await insertSlots(client, scale.month.id, input.month, [[input.key, input.value]], { edited: true });
       const followed: number[] = [];
       const busyDays: number[] = [];
-      const psychDays: number[] = [];
+      const medDays: number[] = [];
       const recessDays: number[] = [];
       if (input.series && isExtraPosition(slot) && input.value.startsWith("w:")) {
         const current = new Map(scale.assignments).set(input.key, input.value);
@@ -249,9 +276,9 @@ export async function PATCH(request: Request) {
           }
           let target = slotKey({ ...slot, day });
           if (current.get(target)) target = slotKey({ ...slot, day, pos: Math.max(roleOf(slot).min, ...keys.map((k) => Number(k.split("|")[4]) + 1)) });
-          // Psicofônico na outra reunião (quarta/sexta) dessa semana: fica de fora.
-          if (isWeeklyPsych(slot) && slotAvailability(input.month, parseSlotKey(target)!, input.value.slice(2), { assignments: current, outside }).blocked) {
-            psychDays.push(day);
+          // Já está na outra Mediúnica (quarta/sexta) dessa semana: fica de fora (a autorização vale só para a data escolhida).
+          if (isWeeklyMed(slot) && slotAvailability(input.month, parseSlotKey(target)!, input.value.slice(2), { assignments: current, outside }).blocked) {
+            medDays.push(day);
             continue;
           }
           if (validateSlotChoice(input.month, parseSlotKey(target)!, input.value, { ...options, assignments: current, outside })) continue;
@@ -275,12 +302,19 @@ export async function PATCH(request: Request) {
           where id=$1 returning version`,
         [scale.month.id, actor.id]
       );
+      await pruneAuthorizations(client);
+      if (authorizedNow) {
+        await appendAudit(actor, {
+          category: "Edição", action: "Autorização da Doutrina: Mediúnica na quarta e na sexta da mesma semana", ...audit("Escala mensal"), entityId: scale.month.id,
+          details: `${input.month} · dia ${slot.day} · ${roleOf(slot).section.n} → ${roleOf(slot).label} · ${authorizedNow}`
+        }, client);
+      }
       await appendAudit(actor, {
         category: "Edição", action: "Alteração manual de escala", ...audit("Escala mensal"), entityId: scale.month.id,
-        details: `${input.month} · ${roleOf(slot).section.n} → ${roleOf(slot).label} · dia ${slot.day}${followed.length ? ` · repetido nos dias ${followed.join(", ")}` : ""}${psychDays.length ? ` · fora dos dias ${psychDays.join(", ")} (psicofônico na outra reunião da semana)` : ""}${sequenced.length ? ` · sequência nos dias ${sequenced.join(", ")}` : ""}`,
+        details: `${input.month} · ${roleOf(slot).section.n} → ${roleOf(slot).label} · dia ${slot.day}${followed.length ? ` · repetido nos dias ${followed.join(", ")}` : ""}${medDays.length ? ` · fora dos dias ${medDays.join(", ")} (já está na outra Mediúnica da semana)` : ""}${sequenced.length ? ` · sequência nos dias ${sequenced.join(", ")}` : ""}`,
         before: { value: before }, after: { value: input.value }
       }, client);
-      return { version: updated.rows[0].version, followed: followed.length, busyDays, psychDays, recessDays, sequenced };
+      return { version: updated.rows[0].version, followed: followed.length, busyDays, medDays, recessDays, sequenced };
     });
     return Response.json(result);
   } catch (error) {
@@ -321,6 +355,7 @@ export async function PUT(request: Request) {
           where id=$1 returning version`,
         [scale.month.id, actor.id]
       );
+      await pruneAuthorizations(client);
       await appendAudit(actor, {
         category: input.op === "add" ? "Inclusão" : "Exclusão",
         action: input.op === "add" ? "Posição adicional na escala" : "Remoção de posição adicional",

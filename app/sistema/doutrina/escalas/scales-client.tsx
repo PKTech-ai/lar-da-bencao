@@ -4,9 +4,9 @@ import Link from "next/link";
 import { useMobileDay } from "@/components/mobile-day-columns";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  DAY_HOURS, DAY_NAME, DOW_ORDER, FREE_THEME, RECESS_KINDS, RECESS_KIND_KEYS, TEMPLATES, THEME_MAX, availabilityIndex, canAddExtra, monthDays, parseSlotKey, psychRuleDay,
-  psychWeekMessage, acceptsTypedStudy, recessKinds, recessSet, roleOf, rowOrder, slotAvailability, slotKey, typedStudyNoun, typedThemeText, typedThemeValue,
-  type Availability, type Conflict, type PsychBooking, type RecessDay, type RecessKind, type ScaleSpeaker, type ScaleStatus, type ScaleStudy, type ScaleWorker
+  DAY_HOURS, DAY_NAME, DOW_ORDER, FREE_THEME, MED_SHEET_NAME, RECESS_KINDS, RECESS_KIND_KEYS, TEMPLATES, THEME_MAX, authorizedWeeks, availabilityIndex, canAddExtra, medSheetBlocks, medSheetWeeks, monthDays, pairedMeetingLabel, shortDate, weekStart, isWeeklyMed, parseSlotKey, medRuleDay,
+  medWeekMessage, acceptsTypedStudy, recessKinds, recessSet, roleOf, rowOrder, slotAvailability, slotKey, typedStudyNoun, typedThemeText, typedThemeValue,
+  type Availability, type Conflict, type MedAuthorization, type MedBooking, type RecessDay, type RecessKind, type ScaleSpeaker, type ScaleStatus, type ScaleStudy, type ScaleWorker
 } from "@/lib/doutrina-scale";
 import { CultoSheetBlock, type SheetCulto } from "./culto-block";
 
@@ -19,8 +19,12 @@ type Payload = {
   options: { workers: ScaleWorker[]; speakers: ScaleSpeaker[]; studies: ScaleStudy[] };
   canEdit: boolean;
   fixed: { id: string; key: string; worker_id: string; worker_name: string; section_name: string; role_label: string }[];
-  /** Psicofônicos de quarta e sexta dos meses vizinhos nas semanas que viram o mês. */
-  outside: PsychBooking[];
+  /** Escalados na Mediúnica de quarta e sexta dos meses vizinhos nas semanas que viram o mês. */
+  outside: MedBooking[];
+  /** Autorizações da Doutrina para a Mediúnica de quarta e sexta na mesma semana. */
+  authorizations: MedAuthorization[];
+  /** A pessoa logada pode autorizar (coordenação da Doutrina ou Administrador). */
+  canAuthorize: boolean;
   /** Dias sem escala do mês (recesso ou evento da casa). */
   recess: RecessDay[];
   /** Culto no Lar do mês (penúltimo sábado), mostrado na folha de sábado. */
@@ -73,7 +77,7 @@ const fmtDate = (date: string) => `${date.slice(8, 10)}/${date.slice(5, 7)}/${da
 const currentMonth = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date()).slice(0, 7);
 
 /** Data da reunião (quarta ou sexta) que vem primeiro num conflito da semana, para a mensagem da regra. */
-function firstPsychDate(conflict: Conflict, ym: string) {
+function firstMedDate(conflict: Conflict, ym: string) {
   const dates = [...conflict.keys.flatMap((k) => { const s = parseSlotKey(k); return s ? [`${ym}-${String(s.day).padStart(2, "0")}`] : []; }), ...(conflict.outsideDates ?? [])];
   return dates.sort()[0] ?? `${ym}-01`;
 }
@@ -87,7 +91,10 @@ function describeSlot(key: string, ym: string) {
 
 export function ScalesClient() {
   const [ym, setYm] = useState(currentMonth);
-  const [dow, setDow] = useState<number>(3);
+  /** Folha aberta: um dia da semana ou a folha única da Mediúnica (segunda, quarta e sexta). */
+  const [sheet, setSheet] = useState<number | "med">(3);
+  /** Autorização da Doutrina em andamento: posição, pessoa e motivo. */
+  const [authorizing, setAuthorizing] = useState<{ key: string; value: string; message: string; reason: string } | null>(null);
   const [data, setData] = useState<Payload | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -150,11 +157,11 @@ export function ScalesClient() {
     void call("POST", { action, version }, (body) => {
       if (action === "generate" || action === "regenerate") {
         const skipped = (body.skipped as string[] | undefined) ?? [];
-        const psychSkipped = (body.psychSkipped as string[] | undefined) ?? [];
+        const medSkipped = (body.medSkipped as string[] | undefined) ?? [];
         return `Escala gerada: ${body.added} posição(ões), ${body.missing} vaga(s) pendente(s), ${body.fixed ?? 0} fixo(s) mantido(s).`
           + (Number(body.recess) ? ` ${body.recess} dia(s) de recesso ou evento ficaram sem ninguém escalado.` : "")
           + (skipped.length ? ` Fixos que não valem mais (afastados ou sem a função/dia na ficha): ${skipped.join("; ")}.` : " Confira funções e trabalhadores.")
-          + (psychSkipped.length ? ` Fixos que ficaram de fora por já serem psicofônicos na outra reunião da semana: ${psychSkipped.join("; ")}.` : "");
+          + (medSkipped.length ? ` Fixos que ficaram de fora por já estarem na outra Mediúnica da semana: ${medSkipped.join("; ")}.` : "");
       }
       if (action === "delete") return `Escala excluída (${body.removed} posição(ões)).`;
       if (action === "publish") return "Escala publicada.";
@@ -181,7 +188,7 @@ export function ScalesClient() {
     ]);
   }, [byKey, data]);
   const conflictKeys = useMemo(() => new Set((data?.review?.invalid ?? []).map((i) => i.key)), [data]);
-  const context = useMemo(() => ({ assignments: byKey, outside: data?.outside ?? [] }), [byKey, data]);
+  const context = useMemo(() => ({ assignments: byKey, outside: data?.outside ?? [], authorized: authorizedWeeks(data?.authorizations ?? []) }), [byKey, data]);
   const index = useMemo(() => availabilityIndex(ym, context), [ym, context]);
   const workerName = useMemo(() => new Map((data?.options.workers ?? []).map((w) => [w.id, w.name])), [data]);
   const fixedByKey = useMemo(() => new Map((data?.fixed ?? []).map((f) => [f.key, f])), [data]);
@@ -201,7 +208,7 @@ export function ScalesClient() {
   function setDayKind(day: number, kind: RecessKind | null) {
     const shown = `${String(day).padStart(2, "0")}/${ym.slice(5)}`;
     if (kind && !recess.has(day)) {
-      const people = [...byKey].filter(([k, v]) => { const s = parseSlotKey(k); return s?.day === day && s.dow === dow && /^[ws]:/.test(v); }).length;
+      const people = [...byKey].filter(([k, v]) => { const s = parseSlotKey(k); return s?.day === day && s.dow === sheet && /^[ws]:/.test(v); }).length;
       if (people && !window.confirm(`Marcar ${shown} como ${RECESS_KINDS[kind].option}? Nesse dia ninguém é escalado: ${people} pessoa(s) escalada(s) sairão da escala.`)) return;
     }
     void call("PUT", { date: `${ym}-${String(day).padStart(2, "0")}`, kind }, (body) => kind
@@ -220,21 +227,21 @@ export function ScalesClient() {
       const days = (list: unknown) => ((list as number[] | undefined) ?? []).map((d) => String(d).padStart(2, "0")).join(", ");
       const skipped = days(body.busyDays);
       const moved = days(body.movedDays);
-      const psych = days(body.psychDays);
+      const med = days(body.medDays);
       const recessed = days(body.recessDays);
       const replaced = ((body.replaced as string[] | undefined) ?? []).join(", ");
       return `${name} agora é fixo 📌 nesta função e já foi colocado em todas as semanas do mês.`
         + (replaced ? ` O fixo antigo em ${replaced}, que não estava valendo, foi retirado.` : "")
         + (moved ? ` No(s) dia(s) ${moved} saiu da outra atividade em que estava: escolha quem fica no lugar.` : "")
         + (skipped ? ` Fora do(s) dia(s) ${skipped}: indisponível na ficha.` : "")
-        + (psych ? ` Fora do(s) dia(s) ${psych}: já é psicofônico na outra reunião mediúnica da semana.` : "")
+        + (med ? ` Fora do(s) dia(s) ${med}: já está na outra Mediúnica da semana.` : "")
         + (recessed ? ` Fora do(s) dia(s) ${recessed}: recesso ou evento.` : "");
     }, "/api/doutrina/scale/fixed");
   }
 
   /**
-   * Opções da posição. Trabalhadores com 🟢 disponível, 🔵 já psicofônico na quarta/sexta da semana (bloqueia só a outra
-   * reunião mediúnica; nas demais funções só informa) e 🔴 já escalado em outra função na data. Quem está na posição
+   * Opções da posição. Trabalhadores com 🟢 disponível, 🔵 já na Mediúnica da quarta/sexta da semana (bloqueia só a outra
+   * reunião mediúnica, salvo autorização; nas demais atividades só informa) e 🔴 já escalado em outra função na data. Quem está na posição
    * aparece só com o nome (o ícone só quando há algo a notar), para a folha continuar limpa.
    */
   function options(key: string, current: string): Choice[] {
@@ -298,17 +305,22 @@ export function ScalesClient() {
     const picked = choices.find((c) => c.value === value);
     if (picked?.availability?.blocked) {
       setMessage("");
+      if (picked.availability.needsAuthorization && data?.canAuthorize) {
+        setError("");
+        setAuthorizing({ key, value, message: picked.availability.message, reason: "" });
+        return;
+      }
       setError(picked.availability.message);
       return;
     }
-    const heads = picked?.availability?.color === "blue" ? ` Atenção: ${data?.options.workers.find((w) => `w:${w.id}` === value)?.name ?? "Este médium"} já está escalado nesta semana como ${picked.availability.note}` : "";
+    const heads = picked?.availability?.color === "blue" ? ` Atenção: ${data?.options.workers.find((w) => `w:${w.id}` === value)?.name ?? "Esta pessoa"} já está escalada nesta semana: ${picked.availability.note}` : "";
     void call("PATCH", { key, value, version, series: extras.has(key) }, (body) => {
       const days = (list: unknown) => ((list as number[] | undefined) ?? []).map((d) => String(d).padStart(2, "0")).join(", ");
       const busy = days(body.busyDays);
-      const psych = days(body.psychDays);
+      const med = days(body.medDays);
       const recessed = days(body.recessDays);
       const note = (busy ? ` Fora do(s) dia(s) ${busy}: já escalado em outra atividade.` : "")
-        + (psych ? ` Fora do(s) dia(s) ${psych}: já é psicofônico na outra reunião mediúnica da semana.` : "")
+        + (med ? ` Fora do(s) dia(s) ${med}: já está na outra Mediúnica da semana.` : "")
         + (recessed ? ` Fora do(s) dia(s) ${recessed}: recesso ou evento.` : "") + heads;
       const sequenced = (body.sequenced as number[] | undefined) ?? [];
       if (sequenced.length) return `Escala atualizada. Os dias ${days(sequenced)} receberam os roteiros seguintes, em sequência.${heads}`;
@@ -336,20 +348,42 @@ export function ScalesClient() {
     if (value !== current) choose(key, value, choices);
   }
 
+  function authorize() {
+    if (!authorizing) return;
+    const { key, value, reason } = authorizing;
+    if (reason.trim().length < 3) return;
+    const name = workerName.get(value.slice(2)) ?? "Trabalhador";
+    setAuthorizing(null);
+    void call("PATCH", { key, value, version, authorize: reason.trim() }, () => `${name}: autorizado pela Doutrina nesta semana. O motivo ficou registrado.`);
+  }
+
   const readOnly = !data?.canEdit || !active || busy;
-  const dates = monthDays(ym, dow);
+  const dates = sheet === "med" ? [] : monthDays(ym, sheet);
+  // Tabelas da folha. Na folha única da Mediúnica cada coluna é uma semana: segunda, quarta e sexta da mesma semana ficam alinhadas.
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const blocks = sheet === "med"
+    ? medSheetBlocks(ym).map((b) => ({
+      dow: b.dow, si: b.si, title: `MEDIÚNICA — ${DAY_NAME[b.dow]} · ${DAY_HOURS[b.dow]}`,
+      cols: b.dates.map((d) => ({ key: weekStart(d.date), day: d.day, inMonth: d.inMonth, label: d.inMonth ? pad(d.day) : shortDate(d.date), note: "" }))
+    }))
+    : TEMPLATES[sheet].map((section, si) => ({
+      dow: sheet, si, title: section.n,
+      cols: dates.map((day) => ({ key: pad(day), day, inMonth: true, label: pad(day), note: isWeeklyMed({ dow: sheet, si, ri: 0 }) ? pairedMeetingLabel(ym, sheet, day) : "" }))
+    }));
   // Celular: uma data por vez (a de hoje ou a última que já passou no mês).
   const todayKey = currentMonth() === ym ? String(Number(new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date()).slice(8))).padStart(2, "0") : "00";
-  const mobile = useMobileDay(dates.map((d) => ({ key: String(d).padStart(2, "0"), label: `${String(d).padStart(2, "0")}/${ym.slice(5)}${recessKind.has(d) ? ` · ${RECESS_KINDS[recessKind.get(d)!].short}` : ""}` })), todayKey);
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+  const mobile = useMobileDay(sheet === "med" ? medSheetWeeks(ym).map((week) => ({ key: week, label: `Semana de ${shortDate(week)}` })) : dates.map((d) => ({ key: String(d).padStart(2, "0"), label: `${String(d).padStart(2, "0")}/${ym.slice(5)}${recessKind.has(d) ? ` · ${RECESS_KINDS[recessKind.get(d)!].short}` : ""}` })), sheet === "med" ? today : todayKey);
 
   return (
     <div className="grid">
       <section className="card no-print">
         <div className="form-row">
-          <label>Mês<input type="month" value={ym} onChange={(e) => { if (e.target.value) { setYm(e.target.value); setTyping(null); } }} /></label>
+          <label>Mês<input type="month" value={ym} onChange={(e) => { if (e.target.value) { setYm(e.target.value); setTyping(null); setAuthorizing(null); } }} /></label>
           <label>Folha
-            <select value={dow} onChange={(e) => { setDow(Number(e.target.value)); setTyping(null); }}>
+            <select value={sheet} onChange={(e) => { setSheet(e.target.value === "med" ? "med" : Number(e.target.value)); setTyping(null); setAuthorizing(null); }}>
               {DOW_ORDER.map((d) => <option key={d} value={d}>{DAY_NAME[d]}</option>)}
+              <option value="med">{MED_SHEET_NAME}</option>
             </select>
           </label>
         </div>
@@ -377,7 +411,8 @@ export function ScalesClient() {
             <button className="button" disabled={readOnly || active?.status !== "approved"} onClick={() => operate("publish")}>Publicar</button>
           </> : null}
           {active ? <>
-            <Link className="button" href={`/sistema/doutrina/escalas/imprimir?month=${ym}&dow=${dow}`}>⎙ Folha</Link>
+            <Link className="button" href={`/sistema/doutrina/escalas/imprimir?month=${ym}&${sheet === "med" ? "folha=mediunica" : `dow=${sheet}`}`}>⎙ Folha</Link>
+            {sheet === "med" ? null : <Link className="button" href={`/sistema/doutrina/escalas/imprimir?month=${ym}&folha=mediunica`}>⎙ Mediúnica (seg, qua e sex)</Link>}
             <Link className="button" href={`/sistema/doutrina/escalas/imprimir?month=${ym}`}>⎙ Mês consolidado</Link>
           </> : null}
         </div>
@@ -389,6 +424,21 @@ export function ScalesClient() {
 
       {error ? <div className="error" role="alert">{error}</div> : null}
       {message ? <div className="success" role="status">{message}</div> : null}
+      {authorizing ? (
+        <form className="card no-print" role="group" aria-label="Autorização da Doutrina" onSubmit={(e) => { e.preventDefault(); authorize(); }}>
+          <h2>Precisa de autorização da Doutrina</h2>
+          <p><strong>{workerName.get(authorizing.value.slice(2)) ?? "Trabalhador"}</strong> · {describeSlot(authorizing.key, ym)}</p>
+          <p className="small">{authorizing.message}</p>
+          <label>Motivo da autorização
+            <input autoFocus required minLength={3} maxLength={200} value={authorizing.reason} placeholder="Ex.: falta de passista nesta sexta"
+              onChange={(e) => setAuthorizing({ ...authorizing, reason: e.target.value })} />
+          </label>
+          <div className="row-actions" style={{ marginTop: 12 }}>
+            <button type="submit" className="button primary" disabled={busy || authorizing.reason.trim().length < 3}>Autorizar e escalar</button>
+            <button type="button" className="button" onClick={() => setAuthorizing(null)}>Cancelar</button>
+          </div>
+        </form>
+      ) : null}
 
       {data && (data.fixed.length || data.canEdit) ? (
         <section className="card no-print fixed-panel">
@@ -422,15 +472,17 @@ export function ScalesClient() {
           <div className="history-list">
             {data.review.conflicts.map((c) => (
               <article key={c.id}>
-                {c.type === "psych_week" ? <>
-                  <strong>{workerName.get(c.workerId) ?? "Médium"} — Psicofônico na quarta e na sexta da mesma semana</strong>
-                  <p className="small">{psychWeekMessage(firstPsychDate(c, ym))} Tire-o de uma das duas reuniões.</p>
+                {c.type === "med_week" ? <>
+                  <strong>{workerName.get(c.workerId) ?? "Trabalhador"} — Mediúnica na quarta e na sexta da mesma semana</strong>
+                  <p className="small">{medWeekMessage(firstMedDate(c, ym))} Troque a pessoa em uma das duas reuniões{data.canAuthorize ? " ou autorize" : ""}.</p>
+                  {data.canAuthorize ? <button type="button" className="button" disabled={readOnly}
+                    onClick={() => setAuthorizing({ key: c.keys[c.keys.length - 1], value: `w:${c.workerId}`, message: medWeekMessage(firstMedDate(c, ym)), reason: "" })}>Autorizar</button> : null}
                 </> : <>
                   <strong>{workerName.get(c.workerId) ?? "Trabalhador"} — Duplicidade no mesmo dia</strong>
                   <p className="small">Aparece em mais de uma atividade no mesmo dia e horário.</p>
                 </>}
                 {c.keys.map((k) => <p key={k} className="small muted">{describeSlot(k, ym)}</p>)}
-                {(c.outsideDates ?? []).map((d) => <p key={d} className="small muted">{fmtDate(d)} · {DAY_NAME[new Date(`${d}T12:00:00Z`).getUTCDay()]} · MEDIÚNICA → PSICOF. (escala de outro mês)</p>)}
+                {(c.outsideDates ?? []).map((d) => <p key={d} className="small muted">{fmtDate(d)} · {DAY_NAME[new Date(`${d}T12:00:00Z`).getUTCDay()]} · MEDIÚNICA (escala de outro mês)</p>)}
               </article>
             ))}
             {data.review.invalid.map((i) => (
@@ -440,18 +492,33 @@ export function ScalesClient() {
         </section>
       ) : null}
 
+      {active && data?.authorizations.length ? (
+        <section className="card no-print">
+          <strong>Autorizados pela Doutrina na quarta e na sexta da mesma semana ({data.authorizations.length})</strong>
+          <ul className="fixed-list">
+            {data.authorizations.map((a) => (
+              <li key={`${a.worker_id}|${a.week}`}>
+                <span><strong>{workerName.get(a.worker_id) ?? "Trabalhador"}</strong> · semana de {fmtDate(a.week)}<br />
+                  <span className="small muted">Motivo: {a.reason} · autorizado por {a.authorized_by}</span></span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       {active ? (
         <section className={`card scale-sheet ${mobile.scope}`}>
           {mobile.picker}
           {data?.canEdit ? (
             <p className="small muted no-print scale-legend">
-              {psychRuleDay(dow)
-                ? "Ao escolher: 🟢 disponível · 🔵 já é psicofônico na quarta ou na sexta desta semana (não pode ser psicofônico na outra reunião) · 🔴 já escalado em outra função nesta data"
-                : "Ao escolher: 🟢 disponível · 🔴 já escalado em outra função nesta data. A regra do psicofônico vale só para quarta e sexta: neste dia, todos os médiuns podem ser escalados conforme o dia disponível na ficha."}
+              {sheet === "med" || medRuleDay(sheet)
+                ? "Ao escolher: 🟢 disponível · 🔵 já está na Mediúnica da quarta ou da sexta desta semana (só entra na outra com autorização da Doutrina) · 🔴 já escalado em outra função nesta data"
+                : "Ao escolher: 🟢 disponível · 🔴 já escalado em outra função nesta data. A regra da Mediúnica vale só entre quarta e sexta: neste dia, a pessoa é escalada conforme o dia disponível na ficha."}
+              {sheet === "med" ? ". Cada coluna é uma semana." : ""}
             </p>
           ) : null}
           <div className="sheet-title">CENTRO ESPÍRITA FILANTRÓPICO LAR DA BÊNÇÃO</div>
-          <div className="sheet-sub">ESCALA DE TRABALHADORES — {DAY_NAME[dow]} — {ym.split("-").reverse().join("/")} · HORÁRIO: {DAY_HOURS[dow]}</div>
+          <div className="sheet-sub">ESCALA DE TRABALHADORES — {sheet === "med" ? MED_SHEET_NAME : DAY_NAME[sheet]} — {ym.split("-").reverse().join("/")}{sheet === "med" ? "" : ` · HORÁRIO: ${DAY_HOURS[sheet]}`}</div>
           {typing ? (
             /* Sugestões da caixa do texto digitado: ao digitar parte do título ou o número, aparecem os estudos da mesma lista. */
             <datalist id="estudos-digitados">
@@ -459,25 +526,26 @@ export function ScalesClient() {
               {options(typing.key, byKey.get(typing.key) ?? "").filter((c) => c.group && !c.disabled).map((c) => <option key={c.value} value={c.label} />)}
             </datalist>
           ) : null}
-          {TEMPLATES[dow].map((section, si) => (
-            <div key={section.n + si}>
-              <h3>{section.n}</h3>
+          {blocks.map(({ dow, si, title, cols }) => { const section = TEMPLATES[dow][si]; return (
+            <div key={`${dow}|${si}`}>
+              <h3>{title}</h3>
               <div className="table-wrap">
-                <table data-grid="">
-                  <thead><tr><th>DIAS</th>{dates.map((day) => <th key={day} data-day={String(day).padStart(2, "0")}>{String(day).padStart(2, "0")}</th>)}</tr></thead>
+                <table data-grid="" className={sheet === "med" ? "med-week-grid" : undefined}>
+                  <thead><tr><th>DIAS</th>{cols.map((c) => <th key={c.key} data-day={c.key}>{c.label}{c.note ? <div className="slot-reference" style={{ margin: 0, fontWeight: 400 }}>{c.note}</div> : null}</th>)}</tr></thead>
                   <tbody>
                     {rowOrder(section).map((ri, shown) => { const [label] = section.r[ri]; return (
                       <tr key={label + ri}>
                         <td>{label}</td>
-                        {dates.map((day) => {
+                        {cols.map(({ key: col, day, inMonth, label: shownDate }) => {
+                          if (!inMonth) return shown ? null : <td key={col} data-day={col} rowSpan={section.r.length} className="muted small">{shownDate}: na escala do outro mês</td>;
                           const closed = recessKind.get(day);
                           if (closed) {
-                            return shown ? null : <td key={day} data-day={String(day).padStart(2, "0")} rowSpan={section.r.length} className="recess-cell">{RECESS_KINDS[closed].sheet}</td>;
+                            return shown ? null : <td key={col} data-day={col} rowSpan={section.r.length} className="recess-cell">{RECESS_KINDS[closed].sheet}</td>;
                           }
                           const prefix = `${dow}|${si}|${ri}|${day}|`;
                           const keys = [...byKey.keys()].filter((k) => k.startsWith(prefix)).sort((a, b) => Number(a.split("|")[4]) - Number(b.split("|")[4]));
                           return (
-                            <td key={day} data-day={String(day).padStart(2, "0")}>
+                            <td key={col} data-day={col}>
                               {keys.map((key) => {
                                 const current = byKey.get(key) ?? "";
                                 const patternKey = `${dow}|${si}|${ri}|${key.split("|")[4]}`;
@@ -485,9 +553,9 @@ export function ScalesClient() {
                                 const pinOk = pinned && current === `w:${pinned.worker_id}`;
                                 const choices = options(key, current);
                                 const occupant = current.startsWith("w:") ? choices.find((c) => c.value === current)?.availability : undefined;
-                                const psychClash = occupant?.color === "blue" && occupant.blocked;
+                                const medClash = occupant?.color === "blue" && occupant.blocked;
                                 const cls = [edited.has(key) ? "slot-edited" : "", duplicateKeys.has(key) ? "slot-duplicate" : "", conflictKeys.has(key) ? "slot-conflict" : "",
-                                  psychClash ? "slot-psych" : "", pinOk ? "slot-fixed" : ""].join(" ");
+                                  medClash ? "slot-psych" : "", pinOk ? "slot-fixed" : ""].join(" ");
                                 const canPin = Boolean(data?.canEdit) && !busy && roleOf({ dow, si, ri }).type !== "STUDY" && Boolean(pinned || current.startsWith("w:"));
                                 const pin = canPin ? (
                                   <button type="button" className={`pin-button${pinned ? " is-pinned" : ""}`} onClick={() => togglePin(patternKey, current)}
@@ -515,7 +583,7 @@ export function ScalesClient() {
                                 }
                                 const select = (
                                   <select key={key} aria-label={describeSlot(key, ym)} className={cls} value={current} disabled={readOnly}
-                                    title={duplicateKeys.has(key) ? "Duplicidade: escalado mais de uma vez neste dia" : psychClash ? occupant!.message : occupant?.color === "blue" ? occupant.message
+                                    title={duplicateKeys.has(key) ? "Duplicidade: escalado mais de uma vez neste dia" : medClash ? occupant!.message : occupant?.color === "blue" ? occupant.message
                                       : roleOf({ dow, si, ri }).type === "STUDY" ? choices.find((c) => c.value === current)?.label : undefined}
                                     onChange={(e) => {
                                       if (e.target.value === TYPE_THEME) setTyping({ key, text: typedThemeText(current) ?? "" });
@@ -554,8 +622,8 @@ export function ScalesClient() {
                 </table>
               </div>
             </div>
-          ))}
-          {dow === 6 && data?.culto ? (
+          ); })}
+          {sheet === 6 && data?.culto ? (
             <CultoSheetBlock culto={data.culto} workers={data.options.workers} onSaved={() => load().catch((e) => setError(e.message))} />
           ) : null}
         </section>

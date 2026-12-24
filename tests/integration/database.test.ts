@@ -249,7 +249,7 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     wednesdays.forEach((day, i) => expect(studyOn.get(day)).toBe(byCode.get(`ROT. 07${i}`)));
   });
 
-  it("RN-ESC-001: psicofônico só numa reunião (quarta ou sexta) da semana, mesmo virando o ano", async () => {
+  it("RN-ESC-001: Mediúnica só numa reunião (quarta ou sexta) da semana, mesmo virando o ano, salvo autorização", async () => {
     const scale = await import("@/app/api/doutrina/scale/route");
     const { monthDays } = await import("@/lib/doutrina-scale");
     // Ano em que a quarta cai em dezembro e a sexta da mesma semana em janeiro (1º de janeiro numa quinta ou sexta).
@@ -269,7 +269,7 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
     const clashes = await query<{ n: number }>(
       `select count(*)::int as n from (
          select a.worker_id from app.scale_assignments a join app.scale_months m on m.id = a.scale_month_id
-          where m.status <> 'deleted' and a.worker_id is not null and a.role_label ~ ' PSICOF\\.$'
+          where m.status <> 'deleted' and a.worker_id is not null and a.role_label like 'MEDIÚNICA → %'
             and extract(isodow from a.work_date) in (3, 5) and a.work_date between $1::date and $2::date
           group by a.worker_id, date_trunc('week', a.work_date) having count(distinct a.work_date) > 1) t`,
       [`${year}-12-01`, `${year + 1}-01-31`]);
@@ -290,22 +290,34 @@ describe.skipIf(!enabled)("Postgres real (papel de runtime lar_app)", async () =
       [year + 1, `${year + 1}-01-${String(fri).padStart(2, "0")}`, onWed]));
     const denied = await scale.PATCH(json("PATCH", { month: jan, key: `5|3|2|${fri}|0`, value: `w:${onWed}`, version: await version(jan) }));
     expect(denied.status).toBe(409);
-    expect((await denied.json()).error).toMatch(/^Este médium já está escalado como psicofônico na quarta-feira desta semana\. Sua inclusão na outra reunião mediúnica não será permitida/);
+    expect((await denied.json()).error).toMatch(/^Este trabalhador já está escalado na Mediúnica de quarta-feira \(\d\d\/12\) desta semana\. .*autorização da Doutrina/);
     // GET informa a quarta de dezembro como semana vizinha (para as cores da tela).
     const state = await (await scale.GET(json("GET", undefined, `https://app.test/x?month=${jan}`))).json();
-    expect(state.outside).toContainEqual({ date: `${year}-12-${String(wed).padStart(2, "0")}`, workerId: onWed });
+    expect(state.outside).toContainEqual({ date: `${year}-12-${String(wed).padStart(2, "0")}`, workerId: onWed, role: "PSICOF." });
 
     // Barreira do banco: nem por acesso direto.
     const setSlot = (ym: string, key: string, value: string) => owner((client) => client.query(
       `update app.scale_assignments a set slot_value = $4, worker_id = nullif(substr($4, 3), '')::uuid
          from app.scale_months m where m.id = a.scale_month_id and m.department_key = 'doutrina' and m.year = $1 and m.month = $2 and a.slot_key = $3`,
       [Number(ym.slice(0, 4)), Number(ym.slice(5)), key, value]));
-    await expect(setSlot(jan, `5|3|2|${fri}|0`, `w:${onWed}`)).rejects.toMatchObject({ code: "LB409", message: expect.stringMatching(/quarta-feira desta semana/) });
-    // Outra função na sexta: permitido (a exclusividade é só da psicofonia).
-    await setSlot(jan, `5|3|1|${fri}|0`, `w:${onWed}`);
+    // Dirigente, passista e psicofônico: as três linhas da Mediúnica.
+    for (const ri of [0, 1, 2]) {
+      await expect(setSlot(jan, `5|3|${ri}|${fri}|0`, `w:${onWed}`)).rejects.toMatchObject({ code: "LB409", message: expect.stringMatching(/quarta-feira \(\d\d\/12\) desta semana/) });
+    }
+    // Autorização da Doutrina (mesma transação da rota): entra, fica registrada e some quando a pessoa sai de uma das reuniões.
+    const auths = () => query<{ reason: string }>("select reason from app.scale_week_authorizations where worker_id = $1", [onWed]);
+    const allowed = await scale.PATCH(json("PATCH", { month: jan, key: `5|3|2|${fri}|0`, value: `w:${onWed}`, version: await version(jan), authorize: "Falta de médium" }));
+    expect(allowed.status).toBe(200);
+    expect((await auths()).rows).toEqual([{ reason: "Falta de médium" }]);
+    expect((await (await scale.GET(json("GET", undefined, `https://app.test/x?month=${dec}`))).json()).authorizations).toHaveLength(1);
+    expect((await scale.PATCH(json("PATCH", { month: jan, key: `5|3|2|${fri}|0`, value: "", version: await version(jan) }))).status).toBe(200);
+    expect((await auths()).rows).toEqual([]);
+    expect((await scale.PATCH(json("PATCH", { month: jan, key: `5|3|2|${fri}|0`, value: `w:${onWed}`, version: await version(jan) }))).status).toBe(409);
+    // Grupo do Passe na sexta: permitido (a exclusividade é só da Mediúnica).
+    await setSlot(jan, `5|4|1|${fri}|0`, `w:${onWed}`);
     // Duas funções na mesma data: barrado.
     await expect(setSlot(jan, `5|0|0|${fri}|0`, `w:${onWed}`)).rejects.toMatchObject({ code: "LB409", message: expect.stringMatching(/nesta data/) });
-    await setSlot(jan, `5|3|1|${fri}|0`, "");
+    await setSlot(jan, `5|4|1|${fri}|0`, "");
     // Excluir a escala de dezembro libera a sexta de janeiro (a disponibilidade é recalculada).
     expect((await scale.POST(json("POST", { month: dec, action: "delete", version: await version(dec) }))).status).toBe(200);
     await setSlot(jan, `5|3|2|${fri}|0`, `w:${onWed}`);

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { attendanceStats, isValidAttendanceCell } from "@/lib/doutrina-attendance";
 import {
-  FREE_THEME, TEMPLATES, THEME_MAX, buildScale, themeLabel, typedThemeText, typedThemeValue, canAddExtra, findConflicts, fixedKey, isWeeklyPsych, monthDays, monthWeekRange, parseFixedKey, parseSlotKey, psychWeekMessage,
+  FREE_THEME, TEMPLATES, THEME_MAX, authorizedWeeks, buildScale, medSheetBlocks, pairedMeetingLabel, themeLabel, typedThemeText, typedThemeValue, canAddExtra, findConflicts, fixedKey, isWeeklyMed, monthDays, monthWeekRange, parseFixedKey, parseSlotKey, medWeekMessage,
   roleOf, rowOrder, slotAvailability, slotKey, studySequence, supersededFixed, validateFixed, validateSlotChoice, validateSlotValue, weekStart, type ScaleWorker
 } from "@/lib/doutrina-scale";
 
@@ -71,10 +71,10 @@ describe("geração da escala", () => {
 
   it("respeita a folga quarta/sexta do psicofônico", () => {
     const scale = buildScale("2026-09", team(6, ["Psicofônico"]), [], []);
-    const psych = (dow: number) => [...scale].filter(([k, v]) => v && parseSlotKey(k)!.dow === dow && roleOf(parseSlotKey(k)!).type === "Psicofônico");
-    for (const [wk, wv] of psych(3)) {
+    const med = (dow: number) => [...scale].filter(([k, v]) => v && parseSlotKey(k)!.dow === dow && roleOf(parseSlotKey(k)!).type === "Psicofônico");
+    for (const [wk, wv] of med(3)) {
       const day = parseSlotKey(wk)!.day;
-      expect(psych(5).filter(([fk, fv]) => fv === wv && parseSlotKey(fk)!.day === day + 2)).toEqual([]);
+      expect(med(5).filter(([fk, fv]) => fv === wv && parseSlotKey(fk)!.day === day + 2)).toEqual([]);
     }
   });
 
@@ -112,17 +112,23 @@ describe("conferência e edição manual", () => {
 
   it("psicofônico na quarta e na sexta da mesma semana é pendência (RN-ESC-001)", () => {
     const assignments = new Map([["3|7|2|2|0", w1], ["5|3|2|4|0", w1]]);
-    expect(findConflicts(assignments, "2026-09")).toEqual([{ id: `psych:${workers[0].id}|2026-08-31`, type: "psych_week", workerId: workers[0].id, keys: ["3|7|2|2|0", "5|3|2|4|0"] }]);
+    expect(findConflicts(assignments, "2026-09")).toEqual([{ id: `med:${workers[0].id}|2026-08-31`, type: "med_week", workerId: workers[0].id, keys: ["3|7|2|2|0", "5|3|2|4|0"] }]);
     // Semanas diferentes (quarta 02/09 e sexta 11/09) não são pendência.
     expect(findConflicts(new Map([["3|7|2|2|0", w1], ["5|3|2|11|0", w1]]), "2026-09")).toEqual([]);
   });
 
   it("recusa a escolha manual de psicofônico na outra reunião da semana e de duas funções na mesma data", () => {
     const context = { assignments: new Map([["3|7|2|2|0", w1]]), workers, speakers, studies };
-    expect(validateSlotChoice("2026-09", parseSlotKey("5|3|2|4|0")!, w1, context)).toBe(psychWeekMessage("2026-09-02"));
+    expect(validateSlotChoice("2026-09", parseSlotKey("5|3|2|4|0")!, w1, context)).toBe(medWeekMessage("2026-09-02"));
     expect(validateSlotChoice("2026-09", parseSlotKey("3|7|0|2|0")!, w1, context)).toMatch(/já está escalado em MEDIÚNICA → PSICOF\. nesta data/);
-    // Outras funções na sexta: permitido (o azul só informa).
-    expect(validateSlotChoice("2026-09", parseSlotKey("5|3|1|4|0")!, w1, context)).toBeNull();
+    // Dirigente e passista da Mediúnica também contam (caso real: passista na quarta 13 e na sexta 15/01/2027).
+    for (const key of ["5|3|0|4|0", "5|3|1|4|0"]) expect(validateSlotChoice("2026-09", parseSlotKey(key)!, w1, context)).toBe(medWeekMessage("2026-09-02"));
+    const passista = { ...context, assignments: new Map([["3|7|1|13|0", w1]]) };
+    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|1|15|0")!, w1, passista)).toBe(medWeekMessage("2027-01-13"));
+    // A quarta 13 não impede a sexta 08, que é da semana da quarta 06.
+    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|1|8|0")!, w1, passista)).toBeNull();
+    // Grupo do Passe na sexta: permitido (o azul só informa).
+    expect(validateSlotChoice("2026-09", parseSlotKey("5|4|1|4|0")!, w1, context)).toBeNull();
     // A ficha continua valendo.
     expect(validateSlotValue(parseSlotKey("5|3|2|4|0")!, w1, context)).toBeNull();
   });
@@ -273,12 +279,12 @@ describe("linha DIALOGADOR da segunda-feira", () => {
   });
 });
 
-describe("RN-ESC-001 — exclusividade semanal do psicofônico", () => {
+describe("RN-ESC-001 — exclusividade semanal da Mediúnica", () => {
   const workers = team(40);
   const x = workers[5];
   const wx = `w:${x.id}`;
-  const psychOn = (scale: Map<string, string>, ym: string, dow: number, day: number) =>
-    [...scale].filter(([k]) => { const s = parseSlotKey(k)!; return s.dow === dow && s.day === day && isWeeklyPsych(s); }).map(([, v]) => v);
+  const medOn = (scale: Map<string, string>, ym: string, dow: number, day: number) =>
+    [...scale].filter(([k]) => { const s = parseSlotKey(k)!; return s.dow === dow && s.day === day && isWeeklyMed(s); }).map(([, v]) => v);
 
   it("semana de segunda a domingo, mesmo virando mês e ano", () => {
     expect(weekStart("2026-12-30")).toBe("2026-12-28");
@@ -289,11 +295,12 @@ describe("RN-ESC-001 — exclusividade semanal do psicofônico", () => {
     expect(monthWeekRange("2026-12")).toEqual({ from: "2026-11-30", to: "2027-01-03" });
   });
 
-  it("só o psicofônico da quarta e da sexta entra na regra; o banco depende do rótulo PSICOF.", () => {
+  it("toda a Mediúnica de quarta e sexta entra na regra, e só ela; o banco depende do rótulo MEDIÚNICA", () => {
     for (const [dow, sections] of Object.entries(TEMPLATES)) {
       sections.forEach((section, si) => section.r.forEach(([label, type], ri) => {
-        expect(label === "PSICOF.").toBe(type === "Psicofônico");
-        expect(isWeeklyPsych({ dow: Number(dow), si, ri })).toBe(type === "Psicofônico" && (dow === "3" || dow === "5"));
+        const labeled = `${section.n} → ${label}`.startsWith("MEDIÚNICA → ") && (dow === "3" || dow === "5");
+        expect(isWeeklyMed({ dow: Number(dow), si, ri })).toBe(labeled);
+        if (type === "Psicofônico" && (dow === "3" || dow === "5")) expect(labeled).toBe(true);
       }));
     }
   });
@@ -303,10 +310,10 @@ describe("RN-ESC-001 — exclusividade semanal do psicofônico", () => {
     const ctx = { assignments };
     expect(slotAvailability("2026-09", parseSlotKey("5|3|2|4|0")!, workers[6].id, ctx)).toMatchObject({ color: "green", blocked: false });
     expect(slotAvailability("2026-09", parseSlotKey("5|3|2|4|0")!, x.id, ctx)).toMatchObject({
-      color: "blue", blocked: true, note: "psicofônico em 02/09 (QUARTA-FEIRA) · MEDIÚNICA → PSICOF.",
-      message: "Este médium já está escalado como psicofônico na quarta-feira desta semana. Sua inclusão na outra reunião mediúnica não será permitida, respeitando o período destinado ao estudo e ao aperfeiçoamento doutrinário."
+      color: "blue", blocked: true, needsAuthorization: true, note: "Mediúnica em 02/09 (QUARTA-FEIRA) · PSICOF.",
+      message: "Este trabalhador já está escalado na Mediúnica de quarta-feira (02/09) desta semana. Quem trabalha na Mediúnica da quarta não trabalha na da sexta da mesma semana, nem o contrário, a não ser com autorização da Doutrina."
     });
-    expect(slotAvailability("2026-09", parseSlotKey("5|3|1|4|0")!, x.id, ctx)).toMatchObject({ color: "blue", blocked: false });
+    expect(slotAvailability("2026-09", parseSlotKey("5|4|1|4|0")!, x.id, ctx)).toMatchObject({ color: "blue", blocked: false });
     expect(slotAvailability("2026-09", parseSlotKey("3|7|2|2|1")!, x.id, ctx)).toMatchObject({ color: "red", blocked: true });
     // A própria posição não conta contra a pessoa.
     expect(slotAvailability("2026-09", parseSlotKey("3|7|2|2|0")!, x.id, ctx)).toMatchObject({ color: "green" });
@@ -327,38 +334,67 @@ describe("RN-ESC-001 — exclusividade semanal do psicofônico", () => {
   it("vale entre meses: quarta 30/12/2026 bloqueia a sexta 01/01/2027 e vice-versa", () => {
     const jan = { assignments: new Map([["5|3|2|1|0", ""]]), outside: [{ date: "2026-12-30", workerId: x.id }] };
     expect(slotAvailability("2027-01", parseSlotKey("5|3|2|1|0")!, x.id, jan)).toMatchObject({ color: "blue", blocked: true });
-    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|2|1|0")!, wx, { ...jan, workers, speakers, studies })).toMatch(/na quarta-feira desta semana/);
+    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|2|1|0")!, wx, { ...jan, workers, speakers, studies })).toMatch(/de quarta-feira \(30\/12\) desta semana/);
     const dec = { assignments: new Map([["3|7|2|30|0", ""]]), outside: [{ date: "2027-01-01", workerId: x.id }] };
-    expect(validateSlotChoice("2026-12", parseSlotKey("3|7|2|30|0")!, wx, { ...dec, workers, speakers, studies })).toMatch(/na sexta-feira desta semana/);
+    expect(validateSlotChoice("2026-12", parseSlotKey("3|7|2|30|0")!, wx, { ...dec, workers, speakers, studies })).toMatch(/de sexta-feira \(01\/01\) desta semana/);
     // Na conferência, a pendência mostra a data do outro mês.
-    expect(findConflicts(new Map([["5|3|2|1|0", wx]]), "2027-01", jan.outside)).toMatchObject([{ type: "psych_week", keys: ["5|3|2|1|0"], outsideDates: ["2026-12-30"] }]);
+    expect(findConflicts(new Map([["5|3|2|1|0", wx]]), "2027-01", jan.outside)).toMatchObject([{ type: "med_week", keys: ["5|3|2|1|0"], outsideDates: ["2026-12-30"] }]);
   });
 
   it("a geração respeita os meses vizinhos, nas duas ordens", () => {
     // Quem a geração poria como psicofônico na sexta 01/01/2027 fica de fora se já estiver na quarta 30/12/2026.
     const plain = buildScale("2027-01", workers, speakers, studies);
-    const fridayIds = psychOn(plain, "2027-01", 5, 1).map((v) => v.slice(2));
-    expect(fridayIds.length).toBe(4);
+    const fridayIds = medOn(plain, "2027-01", 5, 1).map((v) => v.slice(2));
+    expect(fridayIds.length).toBe(6); // dirigente, passista e 4 psicofônicos
     const jan = buildScale("2027-01", workers, speakers, studies, new Map(), fridayIds.map((id) => ({ date: "2026-12-30", workerId: id })));
-    expect(psychOn(jan, "2027-01", 5, 1).filter((v) => fridayIds.includes(v.slice(2)))).toEqual([]);
-    expect(psychOn(jan, "2027-01", 5, 1).every((v) => v.startsWith("w:"))).toBe(true);
+    expect(medOn(jan, "2027-01", 5, 1).filter((v) => fridayIds.includes(v.slice(2)))).toEqual([]);
+    expect(medOn(jan, "2027-01", 5, 1).every((v) => v.startsWith("w:"))).toBe(true);
     // Dezembro gerado depois: a quarta 30/12 não pega quem já está na sexta 01/01.
     const plainDec = buildScale("2026-12", workers, speakers, studies);
-    const wedIds = psychOn(plainDec, "2026-12", 3, 30).map((v) => v.slice(2));
+    const wedIds = medOn(plainDec, "2026-12", 3, 30).map((v) => v.slice(2));
     const dec = buildScale("2026-12", workers, speakers, studies, new Map(), wedIds.map((id) => ({ date: "2027-01-01", workerId: id })));
-    expect(psychOn(dec, "2026-12", 3, 30).filter((v) => wedIds.includes(v.slice(2)))).toEqual([]);
+    expect(medOn(dec, "2026-12", 3, 30).filter((v) => wedIds.includes(v.slice(2)))).toEqual([]);
     expect(findConflicts(dec, "2026-12", wedIds.map((id) => ({ date: "2027-01-01", workerId: id })))).toEqual([]);
   });
 
   it("psicofônico fixo na sexta nunca é sorteado para a quarta; o fixo fica de fora na semana já ocupada", () => {
     const fri = fixedKey({ dow: 5, si: 3, ri: 2, pos: 0 });
     const scale = buildScale("2027-01", workers, speakers, studies, new Map([[fri, x.id]]), [{ date: "2026-12-30", workerId: x.id }]);
-    for (const day of monthDays("2027-01", 3)) expect(psychOn(scale, "2027-01", 3, day)).not.toContain(wx);
+    for (const day of monthDays("2027-01", 3)) expect(medOn(scale, "2027-01", 3, day)).not.toContain(wx);
     // 01/01: já era psicofônico na quarta 30/12 — o fixo não entra; nas outras sextas, entra.
     expect(scale.get(slotKey({ dow: 5, si: 3, ri: 2, day: 1, pos: 0 }))).not.toBe(wx);
-    expect(psychOn(scale, "2027-01", 5, 1)).not.toContain(wx);
+    expect(medOn(scale, "2027-01", 5, 1)).not.toContain(wx);
     for (const day of monthDays("2027-01", 5).slice(1)) expect(scale.get(slotKey({ dow: 5, si: 3, ri: 2, day, pos: 0 }))).toBe(wx);
     expect(findConflicts(scale, "2027-01", [{ date: "2026-12-30", workerId: x.id }])).toEqual([]);
+  });
+});
+
+describe("autorização da Doutrina e folha única da Mediúnica", () => {
+  const workers = team(40);
+  const w = `w:${workers[0].id}`;
+
+  it("a autorização libera só a pessoa e a semana autorizadas; nunca duas funções na mesma data", () => {
+    const authorized = authorizedWeeks([{ worker_id: workers[0].id, week: "2027-01-11" }]);
+    const context = { assignments: new Map([["3|7|1|13|0", w], ["3|7|1|20|0", w]]), workers, speakers, studies, authorized };
+    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|1|15|0")!, w, context)).toBeNull();
+    expect(validateSlotChoice("2027-01", parseSlotKey("5|3|1|22|0")!, w, context)).toBe(medWeekMessage("2027-01-20"));
+    expect(validateSlotChoice("2027-01", parseSlotKey("3|0|0|13|0")!, w, context)).toMatch(/nesta data/);
+    const both = new Map([["3|7|1|13|0", w], ["5|3|1|15|0", w]]);
+    expect(findConflicts(both, "2027-01")).toMatchObject([{ type: "med_week" }]);
+    expect(findConflicts(both, "2027-01", [], authorized)).toEqual([]);
+  });
+
+  it("janeiro de 2027: a sexta 08 fica na coluna da quarta 06, e a sexta 01 na da quarta 30/12", () => {
+    const [mon, wed, fri] = medSheetBlocks("2027-01");
+    expect([mon.dow, wed.dow, fri.dow]).toEqual([1, 3, 5]);
+    expect([mon, wed, fri].map((b) => TEMPLATES[b.dow][b.si].n)).toEqual(["MEDIÚNICA — FUNCIONAMENTO INTERNO", "MEDIÚNICA", "MEDIÚNICA"]);
+    expect(mon.dates.map((d) => d.date)).toEqual(["2026-12-28", "2027-01-04", "2027-01-11", "2027-01-18", "2027-01-25"]);
+    expect(wed.dates.map((d) => d.date)).toEqual(["2026-12-30", "2027-01-06", "2027-01-13", "2027-01-20", "2027-01-27"]);
+    expect(fri.dates.map((d) => d.day)).toEqual([1, 8, 15, 22, 29]);
+    expect(wed.dates.map((d) => d.inMonth)).toEqual([false, true, true, true, true]);
+    expect(pairedMeetingLabel("2027-01", 5, 8)).toBe("semana da quarta 06/01");
+    expect(pairedMeetingLabel("2027-01", 3, 6)).toBe("semana da sexta 08/01");
+    expect(pairedMeetingLabel("2027-01", 0, 3)).toBe("");
   });
 });
 
@@ -437,6 +473,8 @@ const route = vi.hoisted(() => ({
   canEdit: true,
   fixed: [] as { id: string; key: string; worker_id: string; worker_name: string; section_name: string; role_label: string; created_at: string; created_by_name: string }[],
   outside: [] as { date: string; workerId: string }[],
+  authorizations: [] as { worker_id: string; week: string; reason: string; authorized_by: string; authorized_at: string }[],
+  canAuthorize: true,
   recess: [] as { date: string; kind: "recesso" | "encerramento_evangelizacao" | "confraternizacao" }[]
 }));
 
@@ -475,8 +513,14 @@ vi.mock("@/lib/doutrina-data", async (importOriginal) => {
     loadScaleOptions: async () => ({ workers: team(40), speakers, studies }),
     loadFixed: async () => route.fixed,
     lockScales: async () => undefined,
-    loadPsychOutside: async () => route.outside,
+    loadMedOutside: async () => route.outside,
     loadRecess: async () => route.recess,
+    loadAuthorizations: async () => route.authorizations,
+    canAuthorizeWeek: async () => route.canAuthorize,
+    pruneAuthorizations: async () => undefined,
+    saveAuthorization: async (_: unknown, worker_id: string, week: string, reason: string) => {
+      route.authorizations.push({ worker_id, week, reason, authorized_by: "Coord", authorized_at: "" });
+    },
     loadScale: async () => ({ month: route.month, assignments: route.assignments, edited: new Set(), extras: new Set() }),
     insertSlots: async (_: unknown, __: string, ___: string, slots: [string, string][]) => {
       for (const [key, value] of slots) route.assignments.set(key, value);
@@ -526,10 +570,11 @@ describe("trabalhadores fixos", () => {
     expect(validateFixed({ dow: 1, si: 0, ri: 1, pos: 5 }, only, new Map())).toMatch(/Posição inválida/);
     expect(validateFixed({ dow: 1, si: 0, ri: 1, pos: 0 }, undefined, new Map())).toMatch(/fora da Doutrina/);
     expect(validateFixed({ dow: 1, si: 0, ri: 2, pos: 0 }, ana, new Map([["1|0|0|0", ana.id]]))).toMatch(/já está fixo/);
-    // RN-ESC-001: psicofônico fixo na quarta não pode ser fixo como psicofônico na sexta (e vice-versa); outra função na sexta pode.
-    expect(validateFixed({ dow: 5, si: 3, ri: 2, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toMatch(/fixo como psicofônico na quarta-feira\. Sua inclusão na outra reunião mediúnica não será permitida/);
-    expect(validateFixed({ dow: 3, si: 7, ri: 2, pos: 1 }, ana, new Map([["5|3|2|0", ana.id]]))).toMatch(/na sexta-feira/);
-    expect(validateFixed({ dow: 5, si: 3, ri: 1, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toBeNull();
+    // RN-ESC-001: fixo na Mediúnica da quarta não pode ser fixo na da sexta, em nenhuma linha; no Grupo do Passe da sexta pode.
+    expect(validateFixed({ dow: 5, si: 3, ri: 2, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toMatch(/fixo na Mediúnica de quarta-feira\. Quem trabalha na Mediúnica da quarta não trabalha na da sexta/);
+    expect(validateFixed({ dow: 3, si: 7, ri: 2, pos: 1 }, ana, new Map([["5|3|2|0", ana.id]]))).toMatch(/Mediúnica de sexta-feira/);
+    expect(validateFixed({ dow: 5, si: 3, ri: 1, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toMatch(/fixo na Mediúnica de quarta-feira/);
+    expect(validateFixed({ dow: 5, si: 4, ri: 1, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toBeNull();
     expect(validateFixed({ dow: 0, si: 1, ri: 2, pos: 0 }, ana, new Map([["3|7|2|0", ana.id]]))).toBeNull();
   });
 
@@ -574,6 +619,34 @@ describe("API da escala", () => {
     route.fixed = [];
     route.outside = [];
     route.recess = [];
+    route.authorizations = [];
+    route.canAuthorize = true;
+  });
+
+  it("autorização: só a coordenação, com motivo; vale também para quem já estava nas duas reuniões", async () => {
+    await post({ action: "generate" });
+    const [wed] = monthDays("2026-09", 3);
+    const [fri] = monthDays("2026-09", 5);
+    const value = route.assignments.get(`3|7|1|${wed}|0`)!;
+    for (const [k, v] of route.assignments) if (v === value && k.startsWith("5|") && k.split("|")[3] === String(fri)) route.assignments.set(k, "");
+    const key = `5|3|1|${fri}|0`;
+    route.assignments.set(key, value); // já escalado nas duas, como no caso de janeiro
+    const version = route.month!.version;
+    expect((await post({ action: "approve", version })).status).toBe(200);
+    expect(route.month!.status).toBe("pending_issues");
+    const now = () => route.month!.version;
+    expect((await patch({ key, value, version: now(), authorize: " " })).status).toBe(400);
+    route.canAuthorize = false;
+    expect((await patch({ key, value, version: now(), authorize: "Falta de passista" })).status).toBe(403);
+    expect(route.authorizations).toEqual([]);
+    route.canAuthorize = true;
+    expect((await patch({ key, value, version: now(), authorize: "Falta de passista" })).status).toBe(200);
+    expect(route.authorizations).toMatchObject([{ worker_id: value.slice(2), week: "2026-08-31", reason: "Falta de passista" }]);
+    expect(route.audits).toContain("Autorização da Doutrina: Mediúnica na quarta e na sexta da mesma semana");
+    expect(await (await post({ action: "approve", version: now() })).json()).toMatchObject({ status: "approved" });
+    // Pendência que surge depois de aprovada impede publicar.
+    route.authorizations = [];
+    expect((await post({ action: "publish", version: now() })).status).toBe(409);
   });
 
   it("gera, recusa gerar duas vezes sem confirmação e regenera", async () => {
@@ -646,7 +719,7 @@ describe("API da escala", () => {
     const version = route.month!.version;
     const denied = await patch({ key: `5|3|2|${fri}|0`, value: onWed, version });
     expect(denied.status).toBe(409);
-    expect((await denied.json()).error).toBe(psychWeekMessage(`2026-09-${String(wed).padStart(2, "0")}`));
+    expect((await denied.json()).error).toBe(medWeekMessage(`2026-09-${String(wed).padStart(2, "0")}`));
     const sameDay = await patch({ key: `3|0|0|${wed}|0`, value: onWed, version });
     expect(sameDay.status).toBe(409);
     expect((await sameDay.json()).error).toMatch(/nesta data/);
@@ -656,7 +729,7 @@ describe("API da escala", () => {
     route.outside = [{ date: "2026-10-02", workerId: free.id }];
     const cross = await patch({ key: `3|7|2|${lastWed}|0`, value: `w:${free.id}`, version });
     expect(cross.status).toBe(409);
-    expect((await cross.json()).error).toMatch(/na sexta-feira desta semana/);
+    expect((await cross.json()).error).toMatch(/de sexta-feira \(02\/10\) desta semana/);
     expect(route.assignments.get(`3|7|2|${lastWed}|0`)).not.toBe(`w:${free.id}`);
   });
 
@@ -668,7 +741,7 @@ describe("API da escala", () => {
     const res = await post({ action: "approve", version: route.month!.version });
     const body = await res.json();
     expect(body).toMatchObject({ status: "pending_issues", approved: false });
-    expect(body.review.conflicts.some((c: { type: string }) => c.type === "psych_week")).toBe(true);
+    expect(body.review.conflicts.some((c: { type: string }) => c.type === "med_week")).toBe(true);
   });
 
   it("adicional: o trabalhador escolhido segue para as semanas seguintes do mês", async () => {

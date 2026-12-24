@@ -174,7 +174,13 @@ export function slotDate(ym: string, day: number) {
 }
 
 const dowOf = (date: string) => new Date(`${date}T12:00:00Z`).getUTCDay();
-const shortDate = (date: string) => `${date.slice(8, 10)}/${date.slice(5, 7)}`;
+export const shortDate = (date: string) => `${date.slice(8, 10)}/${date.slice(5, 7)}`;
+
+function addDays(date: string, days: number) {
+  const d = new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 /** Segunda-feira da semana (segunda a domingo) de uma data AAAA-MM-DD, mesmo quando a semana vira o mês ou o ano. */
 export function weekStart(date: string) {
@@ -200,40 +206,55 @@ export function roleOf(slot: Pick<Slot, "dow" | "si" | "ri">) {
 }
 
 /**
- * RN-ESC-001 — exclusividade semanal: psicofônico das reuniões mediúnicas de quarta e de sexta.
- * As demais funções (e a psicofonia de segunda e domingo) não entram nesta regra.
- * O banco repete a regra pelo rótulo "→ PSICOF." (migração 202611251200_psicofonico_semana.sql).
+ * RN-ESC-001 — exclusividade semanal da Mediúnica: quem está na de quarta (dirigente, passista ou psicofônico) não entra
+ * na de sexta da mesma semana, nem o contrário, salvo autorização da coordenação da Doutrina.
+ * As demais atividades (e a mediúnica de segunda e de domingo) não entram nesta regra.
+ * O banco repete a regra pelo rótulo "MEDIÚNICA → …" (migração 202612241200_mediunica_semana.sql).
  */
-export function isWeeklyPsych(slot: Pick<Slot, "dow" | "si" | "ri">) {
-  return (slot.dow === 3 || slot.dow === 5) && roleOf(slot).type === "Psicofônico";
+export function isWeeklyMed(slot: Pick<Slot, "dow" | "si" | "ri">) {
+  return (slot.dow === 3 || slot.dow === 5) && roleOf(slot).section === mediunica;
 }
 
 const WEEKDAY: Record<number, string> = { 3: "quarta-feira", 5: "sexta-feira" };
 
 /** Mensagem da regra, com o dia da reunião em que o médium já está. Texto igual ao do banco. */
-export function psychWeekMessage(bookedDate: string) {
-  return `Este médium já está escalado como psicofônico na ${WEEKDAY[dowOf(bookedDate)] ?? "quarta-feira/sexta-feira"} desta semana. `
-    + "Sua inclusão na outra reunião mediúnica não será permitida, respeitando o período destinado ao estudo e ao aperfeiçoamento doutrinário.";
+export function medWeekMessage(bookedDate: string) {
+  return `Este trabalhador já está escalado na Mediúnica de ${WEEKDAY[dowOf(bookedDate)] ?? "quarta-feira/sexta-feira"} (${shortDate(bookedDate)}) desta semana. `
+    + "Quem trabalha na Mediúnica da quarta não trabalha na da sexta da mesma semana, nem o contrário, a não ser com autorização da Doutrina.";
 }
 
-/** Psicofônico de quarta ou sexta já escalado. `key` só existe para posições da escala aberta (as dos meses vizinhos vêm sem). */
-export type PsychBooking = { date: string; workerId: string; key?: string };
+/**
+ * Quem já está na Mediúnica de quarta ou sexta. `role`: linha da folha (DIRIG., PASSIT., PSICOF.).
+ * `key` só existe para posições da escala aberta (as dos meses vizinhos vêm sem).
+ */
+export type MedBooking = { date: string; workerId: string; role?: string; key?: string };
 
-/** Psicofônicos de quarta e sexta da escala do mês. */
-export function psychBookings(ym: string, assignments: ReadonlyMap<string, string>): PsychBooking[] {
-  const list: PsychBooking[] = [];
+/** Autorização da Doutrina para a pessoa trabalhar na quarta e na sexta de uma semana (`week`: a segunda-feira). */
+export type MedAuthorization = { worker_id: string; week: string; reason: string; authorized_by: string; authorized_at: string };
+
+/** Chave da autorização: pessoa e semana. */
+export const medWeekKey = (workerId: string, date: string) => `${workerId}|${weekStart(date)}`;
+
+export function authorizedWeeks(list: readonly Pick<MedAuthorization, "worker_id" | "week">[]): ReadonlySet<string> {
+  return new Set(list.map((a) => `${a.worker_id}|${a.week}`));
+}
+
+/** Escalados na Mediúnica de quarta e de sexta da escala do mês. */
+export function medBookings(ym: string, assignments: ReadonlyMap<string, string>): MedBooking[] {
+  const list: MedBooking[] = [];
   for (const [key, value] of assignments) {
     if (!value.startsWith("w:")) continue;
     const slot = parseSlotKey(key);
-    if (slot && isWeeklyPsych(slot)) list.push({ date: slotDate(ym, slot.day), workerId: value.slice(2), key });
+    if (slot && isWeeklyMed(slot)) list.push({ date: slotDate(ym, slot.day), workerId: value.slice(2), role: roleOf(slot).label, key });
   }
   return list;
 }
 
-export type ScaleContext = { assignments: ReadonlyMap<string, string>; outside?: readonly PsychBooking[] };
+/** `authorized`: semanas liberadas pela Doutrina (`authorizedWeeks`). */
+export type ScaleContext = { assignments: ReadonlyMap<string, string>; outside?: readonly MedBooking[]; authorized?: ReadonlySet<string> };
 
 /** Índice da escala para consultar disponibilidade muitas vezes (a tela calcula para cada nome de cada posição). */
-export type AvailabilityIndex = { sameDay: Map<string, string[]>; weekPsych: Map<string, PsychBooking[]> };
+export type AvailabilityIndex = { sameDay: Map<string, string[]>; weekMed: Map<string, MedBooking[]> };
 
 export function availabilityIndex(ym: string, context: ScaleContext): AvailabilityIndex {
   const sameDay = new Map<string, string[]>();
@@ -244,37 +265,40 @@ export function availabilityIndex(ym: string, context: ScaleContext): Availabili
     if (!sameDay.has(id)) sameDay.set(id, []);
     sameDay.get(id)!.push(key);
   }
-  const weekPsych = new Map<string, PsychBooking[]>();
-  for (const booking of [...psychBookings(ym, context.assignments), ...(context.outside ?? [])]) {
+  const weekMed = new Map<string, MedBooking[]>();
+  for (const booking of [...medBookings(ym, context.assignments), ...(context.outside ?? [])]) {
     const id = `${booking.workerId}|${weekStart(booking.date)}`;
-    if (!weekPsych.has(id)) weekPsych.set(id, []);
-    weekPsych.get(id)!.push(booking);
+    if (!weekMed.has(id)) weekMed.set(id, []);
+    weekMed.get(id)!.push(booking);
   }
-  return { sameDay, weekPsych };
+  return { sameDay, weekMed };
 }
 
-/** Onde a pessoa já é psicofônica (quarta ou sexta) na semana da posição, em outra data. Vale para qualquer função. */
-export function psychInWeek(ym: string, slot: Slot, workerId: string, context: ScaleContext,
-  index: AvailabilityIndex = availabilityIndex(ym, context)): PsychBooking | null {
+/** Onde a pessoa já está na Mediúnica (quarta ou sexta) na semana da posição, em outra data. Vale para qualquer função. */
+export function medInWeek(ym: string, slot: Slot, workerId: string, context: ScaleContext,
+  index: AvailabilityIndex = availabilityIndex(ym, context)): MedBooking | null {
   const self = slotKey(slot);
   const date = slotDate(ym, slot.day);
-  return (index.weekPsych.get(`${workerId}|${weekStart(date)}`) ?? [])
+  return (index.weekMed.get(`${workerId}|${weekStart(date)}`) ?? [])
     .filter((b) => b.key !== self && b.date !== date)
     .sort((a, b) => a.date.localeCompare(b.date))[0] ?? null;
 }
 
-/** Verde: disponível. Azul: já é psicofônico na quarta ou sexta da semana. Vermelho: já escalado em outra função na data. */
-export type Availability = { color: "green" | "blue" | "red"; blocked: boolean; note: string; message: string };
+/**
+ * Verde: disponível. Azul: já está na Mediúnica da quarta ou da sexta da semana. Vermelho: já escalado em outra função na data.
+ * `needsAuthorization`: o bloqueio é o da semana, que a coordenação da Doutrina pode autorizar (o da mesma data, nunca).
+ */
+export type Availability = { color: "green" | "blue" | "red"; blocked: boolean; note: string; message: string; needsAuthorization?: boolean };
 
-/** Folhas em que a RN-ESC-001 aparece (quarta e sexta). Nos outros dias (domingo, segunda...) o médium é escalado só pela ficha. */
-export function psychRuleDay(dow: number) {
+/** Folhas em que a RN-ESC-001 aparece (quarta e sexta). Nos outros dias (domingo, segunda...) a pessoa é escalada só pela ficha. */
+export function medRuleDay(dow: number) {
   return dow === 3 || dow === 5;
 }
 
 /**
  * Disponibilidade de um trabalhador para uma posição, olhando a escala aberta e os meses vizinhos.
- * Bloqueia duas funções na mesma data (qualquer atividade) e o psicofônico na quarta e na sexta da mesma semana.
- * Nas demais funções da quarta e da sexta o azul só informa; nos outros dias não há azul.
+ * Bloqueia duas funções na mesma data (qualquer atividade) e a Mediúnica de quarta e de sexta na mesma semana,
+ * salvo semana autorizada pela Doutrina. Nas demais atividades da quarta e da sexta o azul só informa; nos outros dias não há azul.
  */
 export function slotAvailability(ym: string, slot: Slot, workerId: string, context: ScaleContext,
   index: AvailabilityIndex = availabilityIndex(ym, context)): Availability {
@@ -288,13 +312,51 @@ export function slotAvailability(ym: string, slot: Slot, workerId: string, conte
       message: `Este trabalhador já está escalado em ${where} nesta data. Ninguém exerce duas funções na mesma data: tire-o de lá antes.`
     };
   }
-  const booked = psychRuleDay(slot.dow) ? psychInWeek(ym, slot, workerId, context, index) : null;
+  const booked = medRuleDay(slot.dow) ? medInWeek(ym, slot, workerId, context, index) : null;
   if (booked) {
-    const info = `psicofônico em ${shortDate(booked.date)} (${DAY_NAME[dowOf(booked.date)]}) · MEDIÚNICA → PSICOF.`;
-    if (isWeeklyPsych(slot)) return { color: "blue", blocked: true, note: info, message: psychWeekMessage(booked.date) };
-    return { color: "blue", blocked: false, note: info, message: `Já escalado nesta semana como ${info}` };
+    const info = `Mediúnica em ${shortDate(booked.date)} (${DAY_NAME[dowOf(booked.date)]})${booked.role ? ` · ${booked.role}` : ""}`;
+    if (!isWeeklyMed(slot)) return { color: "blue", blocked: false, note: info, message: `Já escalado nesta semana: ${info}` };
+    if (context.authorized?.has(medWeekKey(workerId, booked.date))) {
+      return { color: "blue", blocked: false, note: `${info} · autorizado pela Doutrina`, message: `Autorizado pela Doutrina nesta semana: ${info}` };
+    }
+    return { color: "blue", blocked: true, needsAuthorization: true, note: info, message: medWeekMessage(booked.date) };
   }
   return { color: "green", blocked: false, note: "", message: "" };
+}
+
+/** A outra reunião da semana na Mediúnica: a sexta da quarta, ou a quarta da sexta (data `AAAA-MM-DD`). */
+export function pairedMeeting(ym: string, dow: number, day: number) {
+  if (!medRuleDay(dow)) return null;
+  return addDays(slotDate(ym, day), dow === 3 ? 2 : -2);
+}
+
+/** "semana da quarta 06/01" (folha de sexta) ou "semana da sexta 08/01" (folha de quarta); vazio nos outros dias. */
+export function pairedMeetingLabel(ym: string, dow: number, day: number) {
+  const pair = pairedMeeting(ym, dow, day);
+  return pair ? `semana da ${dow === 5 ? "quarta" : "sexta"} ${shortDate(pair)}` : "";
+}
+
+/** Folha única da Mediúnica: as reuniões de segunda, quarta e sexta, com uma coluna por semana. */
+export const MED_SHEET_NAME = "MEDIÚNICA — SEGUNDA, QUARTA E SEXTA";
+export type MedSheetDate = { date: string; day: number; inMonth: boolean };
+export type MedSheetBlock = { dow: number; si: number; dates: MedSheetDate[] };
+
+/** Segundas-feiras das semanas que têm ao menos uma segunda, quarta ou sexta no mês. */
+export function medSheetWeeks(ym: string) {
+  return [...new Set([1, 3, 5].flatMap((dow) => monthDays(ym, dow)).map((day) => weekStart(slotDate(ym, day))))].sort();
+}
+
+/** Blocos da folha única, cada um com a data da reunião em cada semana (`inMonth` falso: fica na escala do mês vizinho). */
+export function medSheetBlocks(ym: string): MedSheetBlock[] {
+  const weeks = medSheetWeeks(ym);
+  return [1, 3, 5].map((dow) => ({
+    dow,
+    si: TEMPLATES[dow].findIndex((s) => s.n.startsWith("MEDIÚNICA")),
+    dates: weeks.map((week) => {
+      const date = addDays(week, dow - 1);
+      return { date, day: Number(date.slice(8, 10)), inMonth: date.slice(0, 7) === ym };
+    })
+  }));
 }
 
 /** Extras manuais: passistas só na linha PASSISTAS do Grupo do Passe; recepcionistas, psicofônicos e dialogadores sempre. */
@@ -327,7 +389,7 @@ export function parseFixedKey(key: string): FixedPattern | null {
 
 /**
  * Regras para marcar um fixo (puras): só trabalhador, posição prevista no modelo, com a função e o dia na ficha,
- * uma função fixa por dia e, pela RN-ESC-001, nunca psicofônico fixo na quarta e na sexta ao mesmo tempo.
+ * uma função fixa por dia e, pela RN-ESC-001, nunca fixo na Mediúnica de quarta e na de sexta ao mesmo tempo.
  */
 export function validateFixed(pattern: FixedPattern, worker: ScaleWorker | undefined, current: ReadonlyMap<string, string>): string | null {
   const row = TEMPLATES[pattern.dow]?.[pattern.si]?.r[pattern.ri];
@@ -343,9 +405,9 @@ export function validateFixed(pattern: FixedPattern, worker: ScaleWorker | undef
     const other = parseFixedKey(key);
     if (!other) continue;
     if (other.dow === pattern.dow) return `${worker.name} já está fixo em ${TEMPLATES[other.dow][other.si].n} neste dia.`;
-    if (isWeeklyPsych(pattern) && isWeeklyPsych(other)) {
-      return `${worker.name} já é fixo como psicofônico na ${WEEKDAY[other.dow]}. `
-        + "Sua inclusão na outra reunião mediúnica não será permitida, respeitando o período destinado ao estudo e ao aperfeiçoamento doutrinário.";
+    if (isWeeklyMed(pattern) && isWeeklyMed(other)) {
+      return `${worker.name} já é fixo na Mediúnica de ${WEEKDAY[other.dow]}. `
+        + "Quem trabalha na Mediúnica da quarta não trabalha na da sexta da mesma semana, nem o contrário.";
     }
   }
   return null;
@@ -369,25 +431,26 @@ export function supersededFixed(pattern: FixedPattern, worker: ScaleWorker | und
 /**
  * Gera a escala do mês. `fixed` (`dia-da-semana|seção|linha|posição` → trabalhador) entra primeiro em todas as
  * ocorrências e já conta na divisão do mês; o restante segue a regra de sempre. Sem fixos, o resultado é o mesmo de antes.
- * `outside`: psicofônicos de quarta e sexta dos meses vizinhos nas semanas que viram o mês (RN-ESC-001).
- * O fixo que cairia na outra reunião da semana em que a pessoa já é psicofônica fica de fora naquele dia.
+ * `outside`: escalados na Mediúnica de quarta e sexta dos meses vizinhos nas semanas que viram o mês (RN-ESC-001).
+ * O fixo que cairia na outra reunião da semana em que a pessoa já está na Mediúnica fica de fora naquele dia.
+ * A geração nunca usa autorização: ela vale só para a escolha feita à mão, data a data.
  * `closed`: dias de recesso — as posições existem, vazias, e ninguém é escalado nem conta na divisão do mês.
  */
 export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers: readonly ScaleSpeaker[], studies: readonly ScaleStudy[],
-  fixed: ReadonlyMap<string, string> = new Map(), outside: readonly PsychBooking[] = [], closed: Pick<ReadonlySet<number>, "has"> = new Set()) {
+  fixed: ReadonlyMap<string, string> = new Map(), outside: readonly MedBooking[] = [], closed: Pick<ReadonlySet<number>, "has"> = new Set()) {
   const assignments = new Map<string, string>();
   const count = new Map<string, number>();
   const bump = (id: string) => count.set(id, (count.get(id) ?? 0) + 1);
   const ordered = (list: ScaleWorker[]) => list.sort((a, b) => (count.get(a.id) ?? 0) - (count.get(b.id) ?? 0) || a.name.localeCompare(b.name, "pt-BR") || a.id.localeCompare(b.id));
-  // Semana → quem já é psicofônico de quarta/sexta e em que data (deste mês e dos vizinhos).
-  const psychWeek = new Map<string, Map<string, string>>();
+  // Semana → quem já está na Mediúnica de quarta/sexta e em que data (deste mês e dos vizinhos).
+  const medWeek = new Map<string, Map<string, string>>();
   const book = (date: string, id: string) => {
     const week = weekStart(date);
-    if (!psychWeek.has(week)) psychWeek.set(week, new Map());
-    psychWeek.get(week)!.set(id, date);
+    if (!medWeek.has(week)) medWeek.set(week, new Map());
+    medWeek.get(week)!.set(id, date);
   };
   const bookedElsewhere = (date: string, id: string) => {
-    const other = psychWeek.get(weekStart(date))?.get(id);
+    const other = medWeek.get(weekStart(date))?.get(id);
     return other !== undefined && other !== date;
   };
   for (const b of outside) book(b.date, b.workerId);
@@ -397,9 +460,9 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
     .filter((f): f is { pattern: FixedPattern; id: string } => f.pattern !== null)
     .sort((a, b) => a.pattern.si - b.pattern.si || a.pattern.ri - b.pattern.ri || a.pattern.pos - b.pattern.pos);
   for (const { pattern, id } of fixedPatterns) monthDays(ym, pattern.dow).filter((day) => !closed.has(day)).forEach(() => bump(id));
-  // Psicofônico fixo na sexta não é sorteado para a quarta (e vice-versa): a quarta é preenchida antes da sexta.
-  const fixedPsych = new Map<number, Set<string>>([[3, new Set()], [5, new Set()]]);
-  for (const { pattern, id } of fixedPatterns) if (isWeeklyPsych(pattern)) fixedPsych.get(pattern.dow)!.add(id);
+  // Fixo na Mediúnica da sexta não é sorteado para a quarta (e vice-versa): a quarta é preenchida antes da sexta.
+  const fixedMed = new Map<number, Set<string>>([[3, new Set()], [5, new Set()]]);
+  for (const { pattern, id } of fixedPatterns) if (isWeeklyMed(pattern)) fixedMed.get(pattern.dow)!.add(id);
 
   for (const dow of [0, 1, 3, 4, 5, 6]) {
     for (const day of monthDays(ym, dow)) {
@@ -414,11 +477,11 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
       // Fixos primeiro, inclusive os de posição adicional.
       for (const { pattern, id } of fixedPatterns) {
         if (pattern.dow !== dow || used.has(id)) continue;
-        const psych = isWeeklyPsych(pattern);
-        if (psych && bookedElsewhere(date, id)) continue;
+        const med = isWeeklyMed(pattern);
+        if (med && bookedElsewhere(date, id)) continue;
         assignments.set(slotKey({ ...pattern, day }), `w:${id}`);
         used.add(id);
-        if (psych) book(date, id);
+        if (med) book(date, id);
       }
       TEMPLATES[dow].forEach((section, si) => {
         // Na ordem da folha: quem tem duas funções vai primeiro para a linha que aparece antes.
@@ -445,11 +508,11 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
               }
               continue;
             }
-            const psych = isWeeklyPsych({ dow, si, ri });
+            const med = isWeeklyMed({ dow, si, ri });
             // A outra reunião da semana em recesso não tem fixo para proteger.
-            const pairFixed = psych && !closed.has(dow === 3 ? day + 2 : day - 2) ? fixedPsych.get(dow === 3 ? 5 : 3)! : new Set<string>();
+            const pairFixed = med && !closed.has(dow === 3 ? day + 2 : day - 2) ? fixedMed.get(dow === 3 ? 5 : 3)! : new Set<string>();
             const pool = workers.filter((w) => eligible(w, type, dow) && !used.has(w.id)
-              && !(psych && (bookedElsewhere(date, w.id) || pairFixed.has(w.id))));
+              && !(med && (bookedElsewhere(date, w.id) || pairFixed.has(w.id))));
             const chosen = ordered(pool)[0];
             if (!chosen) {
               assignments.set(key, "");
@@ -458,7 +521,7 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
             assignments.set(key, `w:${chosen.id}`);
             used.add(chosen.id);
             bump(chosen.id);
-            if (psych) book(date, chosen.id);
+            if (med) book(date, chosen.id);
           }
         });
       });
@@ -467,10 +530,11 @@ export function buildScale(ym: string, workers: readonly ScaleWorker[], speakers
   return assignments;
 }
 
-/** `same_day`: duas funções na mesma data. `psych_week`: psicofônico na quarta e na sexta da mesma semana (`outsideDates`: datas de meses vizinhos). */
-export type Conflict = { id: string; type: "same_day" | "psych_week"; workerId: string; keys: string[]; outsideDates?: string[] };
+/** `same_day`: duas funções na mesma data. `med_week`: Mediúnica na quarta e na sexta da mesma semana, sem autorização (`outsideDates`: datas de meses vizinhos). */
+export type Conflict = { id: string; type: "same_day" | "med_week"; workerId: string; keys: string[]; outsideDates?: string[] };
 
-export function findConflicts(assignments: ReadonlyMap<string, string>, ym?: string, outside: readonly PsychBooking[] = []): Conflict[] {
+export function findConflicts(assignments: ReadonlyMap<string, string>, ym?: string, outside: readonly MedBooking[] = [],
+  authorized: ReadonlySet<string> = new Set()): Conflict[] {
   const conflicts: Conflict[] = [];
   const sameDay = new Map<string, string[]>();
   for (const [key, value] of assignments) {
@@ -484,16 +548,17 @@ export function findConflicts(assignments: ReadonlyMap<string, string>, ym?: str
     if (keys.length > 1) conflicts.push({ id: `same:${keys.sort().join(":")}`, type: "same_day", workerId: group.split("|")[2].slice(2), keys });
   }
   if (!ym) return conflicts;
-  const weeks = new Map<string, PsychBooking[]>();
-  for (const booking of [...psychBookings(ym, assignments), ...outside]) {
+  const weeks = new Map<string, MedBooking[]>();
+  for (const booking of [...medBookings(ym, assignments), ...outside]) {
     const group = `${booking.workerId}|${weekStart(booking.date)}`;
     weeks.set(group, [...(weeks.get(group) ?? []), booking]);
   }
   for (const [group, list] of weeks) {
+    if (authorized.has(group)) continue;
     const keys = list.flatMap((b) => (b.key ? [b.key] : [])).sort();
     if (!keys.length || new Set(list.map((b) => b.date)).size < 2) continue;
     const outsideDates = list.filter((b) => !b.key).map((b) => b.date).sort();
-    conflicts.push({ id: `psych:${group}`, type: "psych_week", workerId: group.split("|")[0], keys, ...(outsideDates.length ? { outsideDates } : {}) });
+    conflicts.push({ id: `med:${group}`, type: "med_week", workerId: group.split("|")[0], keys, ...(outsideDates.length ? { outsideDates } : {}) });
   }
   return conflicts;
 }
@@ -557,7 +622,7 @@ export function validateSlotValue(
 
 /**
  * Escolha manual (inclusão, troca, substituição): ficha e modelo, mais a escala inteira e os meses vizinhos —
- * ninguém em duas funções na mesma data e nenhum psicofônico na quarta e na sexta da mesma semana (RN-ESC-001).
+ * ninguém em duas funções na mesma data e ninguém na Mediúnica de quarta e na de sexta da mesma semana sem autorização (RN-ESC-001).
  */
 export function validateSlotChoice(
   ym: string,

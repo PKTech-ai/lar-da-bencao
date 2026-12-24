@@ -4,7 +4,7 @@ import { appendAudit } from "@/lib/audit";
 import { assertSameOrigin } from "@/lib/csrf";
 import { transaction } from "@/lib/db";
 import { AppError, errorResponse } from "@/lib/errors";
-import { insertSlots, loadScale, lockScales, requireDoutrina } from "@/lib/doutrina-data";
+import { insertSlots, loadScale, lockScales, pruneAuthorizations, requireDoutrina } from "@/lib/doutrina-data";
 import { DAY_NAME, RECESS_KINDS, RECESS_KIND_KEYS, TEMPLATES, isValidMonth, parseSlotKey } from "@/lib/doutrina-scale";
 
 const schema = z.object({
@@ -67,6 +67,7 @@ export async function PUT(request: Request) {
           [scale.month.id, actor.id]
         );
       }
+      await pruneAuthorizations(client);
       const name = (kind: string | null) => (kind ? RECESS_KINDS[kind as keyof typeof RECESS_KINDS]?.option ?? kind : "Escala normal");
       await appendAudit(actor, {
         category: input.kind ? (previous ? "Edição" : "Inclusão") : "Exclusão",
